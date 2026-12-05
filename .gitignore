@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# HF / 临时缓存
+.cache/
+*.log
+
+# IDE
+.idea/
+.vscode/

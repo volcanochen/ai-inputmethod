@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="tokyo-night">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="x-content-type" content="presentation" />
+<meta name="x-presentation-version" content="1.0" />
+<meta name="x-presentation-indicator" content="deck-stage .slide" />
+<title>上下文感知拼音输入法 · M1 原型验证</title>
+<link rel="stylesheet" href="./_shared/fonts.css">
+<link rel="stylesheet" href="./_shared/base.css">
+<link id="theme-link" rel="stylesheet" href="./_shared/themes/tokyo-night.css">
+<link rel="stylesheet" href="./_shared/animations/animations.css">
+<link rel="stylesheet" href="./_shared/decorations.css">
+<script src="./_shared/echarts.min.js"></script>
+<script src="./_shared/echarts-theme-sync.js"></script>
+<style>
+/* —— 封面氛围(仅作用于封面内部元素) —— */
+.cover-bg{position:absolute;inset:0;overflow:hidden}
+.cover-bg .placeholder{width:100%;height:100%;background:
+  radial-gradient(80% 60% at 30% 40%,rgba(122,162,247,.28),transparent 70%),
+  radial-gradient(70% 50% at 75% 60%,rgba(187,154,247,.22),transparent 70%),
+  linear-gradient(135deg,#0f1117,#161b28)}
+.cover-scrim{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.18) 0%,rgba(0,0,0,.5) 100%)}
+.cover-content{position:relative;z-index:2;height:100%;display:flex;flex-direction:column;justify-content:center;padding:56px 72px}
+.cover-content .h1{font-size:72px;font-weight:900;line-height:1.08;letter-spacing:-.03em;margin:0}
+.cover-content .lede{font-size:22px;margin:22px 0 0;max-width:60ch}
+/* —— 架构图 —— */
+.arch{margin-top:20px;display:grid;grid-template-rows:auto auto auto;gap:20px}
+.arch .tier{display:grid;grid-template-columns:150px 1fr;align-items:stretch;gap:22px}
+.arch .tname{display:flex;align-items:center;justify-content:center;background:var(--surface-2);border-radius:var(--radius);padding:18px;font-weight:600;font-size:13px;color:var(--text-2);text-transform:uppercase;letter-spacing:.1em;text-align:center}
+.arch .cells{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+.arch .cells.c3{grid-template-columns:repeat(3,1fr)}
+.arch .cell{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px;text-align:center;box-shadow:var(--shadow)}
+.arch .cell .ic{font-size:24px}
+.arch .cell h4{font-size:14px;margin:6px 0 2px}
+.arch .cell p{font-size:11px;color:var(--text-3);margin:0;line-height:1.5}
+.arch .tier.hl .cell{border-top:3px solid var(--accent)}
+/* —— 表格 —— */
+.t{width:100%;border-collapse:collapse;font-size:17px}
+.t th,.t td{padding:14px 18px;text-align:left;border-bottom:1px solid var(--border)}
+.t th{font-size:12px;text-transform:uppercase;letter-spacing:.1em;color:var(--text-3);font-weight:600}
+.t tr:hover td{background:var(--surface-2)}
+.t td.num{font-variant-numeric:tabular-nums;text-align:right}
+.up{color:var(--good)}.dn{color:var(--bad)}
+.bad-cand{color:var(--bad);text-decoration:line-through;text-decoration-thickness:1px}
+.good-cand{color:var(--good);font-weight:600}
+/* —— 流程步骤 —— */
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:22px;margin-top:28px}
+.step{position:relative;padding:24px 26px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);box-shadow:var(--shadow)}
+.step .num{position:absolute;top:-24px;left:22px;width:48px;height:48px;border-radius:50%;background:var(--accent);color:#0f1117;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:20px;box-shadow:var(--shadow)}
+.step h4{margin:18px 0 8px;font-size:17px}
+.step p{font-size:13px;color:var(--text-2);line-height:1.6}
+.step .tag{display:inline-block;margin-top:10px;font-size:11px;padding:3px 10px;border-radius:999px;background:var(--surface-2);color:var(--text-3)}
+/* —— KPI —— */
+.grid.g4{grid-template-columns:repeat(4,1fr)}
+/* —— 路线图 —— */
+.rm{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin-top:28px;border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
+.rm .col{padding:20px 22px;border-right:1px solid var(--border);background:var(--surface);position:relative}
+.rm .col:last-child{border-right:none}
+.rm .col .tag{display:inline-block;padding:3px 12px;border-radius:999px;font-size:11px;background:var(--surface-2);color:var(--text-2);margin-bottom:10px}
+.rm .col.now{background:color-mix(in srgb,var(--accent) 6%,var(--surface))}
+.rm .col.now .tag{background:var(--accent);color:#0f1117}
+.rm h4{font-size:15px;margin:8px 0 4px}
+.rm ul{padding-left:18px;margin:8px 0 0;font-size:13px;color:var(--text-2)}
+.rm li{margin-bottom:6px;line-height:1.5}
+/* —— 三列 —— */
+.grid.g3{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+</style>
+</head>
+<body data-themes="tokyo-night,dracula,catppuccin-mocha" data-theme-base="./_shared/themes/">
+<deck-stage width="1920" height="1080">
+
+  <!-- 1. 封面 -->
+  <section class="slide" data-deck-label="封面" style="padding:0">
+    <div class="cover-bg"><div class="placeholder"></div></div>
+    <div class="cover-scrim"></div>
+    <div class="cover-content">
+      <div class="deck-header"><span class="eyebrow">IME 项目 · M1 阶段汇报</span><span class="eyebrow">2026-12-06</span></div>
+      <div class="anim-stagger-list" style="margin-top:auto;margin-bottom:auto">
+        <h1 class="h1 anim-fade-up" data-anim="fade-up">让输入法<span class="gradient-text">读懂前文</span></h1>
+        <p class="lede">上下文感知拼音输入法 · M1 原型验证报告——用真实本地大模型(Qwen2.5-0.5B)证明:候选排序可以由前文决定。</p>
+      </div>
+      <div class="deck-footer"><span class="dim2">Windows 输入法项目组</span><span class="slide-number" data-current="1" data-total="15"></span></div>
+    </div>
+    <div class="notes">开场:今天汇报输入法项目的第一个里程碑。核心命题是"前文决定候选",M1 用可复现的离线实验验证了这条路线。全篇约 10 分钟。</div>
+  </section>
+
+  <!-- 2. 目录 -->
+  <section class="slide" data-deck-label="议程">
+    <p class="kicker">Agenda</p>
+    <h2 class="h2">今天讲四件事</h2>
+    <div class="grid g4 mt-l anim-stagger-list" data-anim-target style="margin-top:48px">
+      <div class="card"><h4>01 · 问题与思路</h4><p class="dim">现有拼音输入法为什么联想差,核心命题是什么。</p></div>
+      <div class="card"><h4>02 · 系统方案</h4><p class="dim">两级模型架构:n-gram 快解码 + LLM 上下文重排。</p></div>
+      <div class="card"><h4>03 · M1 原型验证</h4><p class="dim">140 条评测集、真实本地模型、量化对比结果。</p></div>
+      <div class="card"><h4>04 · 结论与下一步</h4><p class="dim">两个关键发现,以及 M2~M4 路线图。</p></div>
+    </div>
+    <div class="notes">结构:先立问题,再给方案,然后用数据验证,最后落到下一步。</div>
+  </section>
+
+  <!-- 3. 章节页:问题与思路 -->
+  <section class="slide deco-grid tc center" data-deck-label="章节 01">
+    <div style="max-width:860px;margin:0 auto">
+      <p class="kicker anim-fade-down" data-anim="fade-down">Section · 01</p>
+      <h1 class="h1 anim-rise-in" data-anim="rise-in" style="font-size:96px">问题与<span class="gradient-text">思路</span></h1>
+      <div class="divider-accent" style="margin:24px auto"></div>
+      <p class="lede" style="margin:0 auto">为什么现有拼音输入法的联想能力差?</p>
+    </div>
+    <div class="notes">第一章:先把痛点讲清楚。</div>
+  </section>
+
+  <!-- 4. 三个痛点 -->
+  <section class="slide" data-deck-label="现有输入法的三个痛点">
+    <p class="kicker">Pain Points</p>
+    <h2 class="h2">联想能力差,差在三个地方</h2>
+    <div class="grid g3 mt-l anim-stagger-list" data-anim-target style="margin-top:48px">
+      <div class="card"><div style="font-size:44px">📖</div><h4 class="mt-s">候选靠静态词频</h4><p class="dim">排序依据是全局统计词频——写技术文档和聊微信,给出的是同一套候选。</p></div>
+      <div class="card"><div style="font-size:44px">🔍</div><h4 class="mt-s">上下文利用浅</h4><p class="dim">解码时只看句内已上屏的一两个词;跨句、跨段的前文基本不参与打分。</p></div>
+      <div class="card"><div style="font-size:44px">🧠</div><h4 class="mt-s">本地没有神经模型</h4><p class="dim">真正理解语境的语言模型,要么在云端,要么根本不参与候选排序。</p></div>
+    </div>
+    <div class="notes">三个痛点层层递进:词频是死的、上下文是浅的、模型是缺的。第三点也是我们的机会:现在本地 GPU 已经能跑小模型了。</div>
+  </section>
+
+  <!-- 5. 核心思路 -->
+  <section class="slide center tc" data-deck-label="核心思路">
+    <div style="max-width:1100px">
+      <p class="kicker">核心命题</p>
+      <blockquote class="anim-fade-up" data-anim="fade-up" style="font-size:52px;line-height:1.3;margin:24px 0 24px;font-weight:700">
+        同一个拼音串,在不同的前文下,<br>应当给出<span class="gradient-text">不同的候选</span>。
+      </blockquote>
+      <p class="lede" style="margin:0 auto;max-width:72ch">做法:把已上屏文本作为强约束引入解码——不是孤立地按词频排序,而是按 P(候选 | 前文) 重排。这一定可以提升精度,提高输入效率。</p>
+    </div>
+    <div class="notes">这一页只讲一句话:前文决定候选。后面所有内容都是围绕如何实现和验证这句话。</div>
+  </section>
+
+  <!-- 6. 章节页:系统方案 -->
+  <section class="slide deco-grid tc center" data-deck-label="章节 02">
+    <div style="max-width:860px;margin:0 auto">
+      <p class="kicker anim-fade-down" data-anim="fade-down">Section · 02</p>
+      <h1 class="h1 anim-rise-in" data-anim="rise-in" style="font-size:96px">系统<span class="gradient-text">方案</span></h1>
+      <div class="divider-accent" style="margin:24px auto"></div>
+      <p class="lede" style="margin:0 auto">两级模型:毫秒级快解码 + 智能级慢重排。</p>
+    </div>
+    <div class="notes">第二章:架构。</div>
+  </section>
+
+  <!-- 7. 架构 -->
+  <section class="slide" data-deck-label="系统架构">
+    <p class="kicker">Architecture · 系统总览</p>
+    <h2 class="h2">主链路 ≤50ms,上下文引擎供弹</h2>
+    <div class="arch anim-stagger-list" data-anim-target>
+      <div class="tier"><div class="tname">主链路<br>≤ 50ms</div>
+        <div class="cells">
+          <div class="cell"><div class="ic">⌨️</div><h4>按键输入</h4><p>拼音键序</p></div>
+          <div class="cell"><div class="ic">🔤</div><h4>音节切分</h4><p>声母韵母自动机</p></div>
+          <div class="cell"><div class="ic">🕸️</div><h4>词格解码</h4><p>Viterbi + n-gram</p></div>
+          <div class="cell"><div class="ic">🎯</div><h4>上下文重排</h4><p>LLM 对 top-10 打分</p></div>
+          <div class="cell"><div class="ic">✅</div><h4>候选上屏</h4><p>文本回流滑窗</p></div>
+        </div>
+      </div>
+      <div class="tier hl"><div class="tname">上下文引擎</div>
+        <div class="cells c3">
+          <div class="cell"><div class="ic">🪟</div><h4>前文滑窗</h4><p>最近 128~256 字,上屏即回流</p></div>
+          <div class="cell"><div class="ic">⚡</div><h4>n-gram 词频模型</h4><p>量化内存映射,词格内毫秒级打分</p></div>
+          <div class="cell"><div class="ic">🧠</div><h4>神经重排模型</h4><p>Qwen2.5-0.5B 本地推理,只排不改</p></div>
+        </div>
+      </div>
+      <div class="tier"><div class="tname">个性化学习</div>
+        <div class="cells c3">
+          <div class="cell"><div class="ic">👤</div><h4>用户词库</h4><p>上屏词实时写入,新旧衰减</p></div>
+          <div class="cell"><div class="ic">🔁</div><h4>语料自适应</h4><p>积累语料做增量微调</p></div>
+          <div class="cell"><div class="ic">🔒</div><h4>全程本地</h4><p>不上传按键,隐私即卖点</p></div>
+        </div>
+      </div>
+    </div>
+    <div class="notes">关键设计:神经模型不参与逐字生成,只对解码器给出的 top-10 候选重排序——这把延迟控制在毫秒级。上屏文本实时回流前文窗口,越打越准。</div>
+  </section>
+
+  <!-- 8. 延迟预算 -->
+  <section class="slide" data-deck-label="延迟预算">
+    <p class="kicker">Latency Budget</p>
+    <h2 class="h2">每个环节都要在预算之内</h2>
+    <div class="card mt-l" style="padding:4px 16px;margin-top:36px">
+      <table class="t">
+        <thead><tr><th>环节</th><th>方法</th><th class="num">延迟预算</th></tr></thead>
+        <tbody>
+          <tr><td><b>音节切分</b></td><td>确定性自动机,声母韵母表驱动</td><td class="num">&lt; 1ms</td></tr>
+          <tr><td><b>词格解码</b></td><td>Viterbi Beam + 量化 n-gram(KenLM 式内存映射)</td><td class="num">≤ 15ms</td></tr>
+          <tr><td><b>上下文重排</b></td><td>小型 LLM(int8),仅对 top-10 候选打分</td><td class="num">≤ 25ms</td></tr>
+          <tr><td><b>候选渲染</b></td><td>候选窗 UI 自绘</td><td class="num">≤ 10ms</td></tr>
+          <tr><td><b>合计</b></td><td>—</td><td class="num up">≤ 50ms 感知流畅线</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="dim" style="margin-top:20px;font-size:14px">M1 实测:10 候选单批重排 57ms(GPU fp16)——通过 int8 量化 + 批合并可压入预算。</p>
+    <div class="notes">50ms 是打字感知流畅的经验阈值。当前 57ms 是未优化的 fp16 实测值,M2 会做 int8 和延迟优化。</div>
+  </section>
+
+  <!-- 9. 章节页:M1 原型验证 -->
+  <section class="slide deco-grid tc center" data-deck-label="章节 03">
+    <div style="max-width:860px;margin:0 auto">
+      <p class="kicker anim-fade-down" data-anim="fade-down">Section · 03</p>
+      <h1 class="h1 anim-rise-in" data-anim="rise-in" style="font-size:96px">M1 原型<span class="gradient-text">验证</span></h1>
+      <div class="divider-accent" style="margin:24px auto"></div>
+      <p class="lede" style="margin:0 auto">140 条评测 × 真实本地模型,拿数据说话。</p>
+    </div>
+    <div class="notes">第三章:实验。强调真实本地模型,不是模拟器。</div>
+  </section>
+
+  <!-- 10. 验证方法 -->
+  <section class="slide" data-deck-label="验证方法">
+    <p class="kicker">Method · 四步管线</p>
+    <h2 class="h2">离线原型:不碰 Windows 框架,先验证核心假设</h2>
+    <div class="steps anim-stagger-list" data-anim-target>
+      <div class="step"><div class="num">1</div><h4>构造评测集</h4><p>140 组「前文 + 目标句」,覆盖科技/聊天/办公/文学/新闻五领域;目标句刻意包含同音歧义,只有结合前文才能选对。</p><span class="tag">eval_sentences.json</span></div>
+      <div class="step"><div class="num">2</div><h4>基线解码器</h4><p>词格 Viterbi + 静态词频(26 万词条拼音词库),不使用任何上下文——模拟传统输入法。</p><span class="tag">无上下文对照组</span></div>
+      <div class="step"><div class="num">3</div><h4>LLM 上下文重排</h4><p>取基线 top-10 候选,用本地 Qwen2.5-0.5B 计算 log P(候选 | 前文),重新排序。</p><span class="tag">实验组</span></div>
+      <div class="step"><div class="num">4</div><h4>量化对比</h4><p>统计 Top-1 / Top-5 命中率、分领域表现、推理延迟。RTX 3080 Ti,GPU 推理。</p><span class="tag">可复现脚本</span></div>
+    </div>
+    <div class="notes">方法设计要点:对照组是"最弱化但公平"的传统输入法(纯词频);两组唯一的差别就是上下文重排,归因干净。</div>
+  </section>
+
+  <!-- 11. 评测结果图表 -->
+  <section class="slide" data-deck-label="评测结果">
+    <p class="kicker">Results · Top-1 首选命中率</p>
+    <h2 class="h2">五个领域全部正向提升,总体相对提升 32%</h2>
+    <div class="card mt-l" style="height:520px;padding:28px;margin-top:32px"><div id="c" style="width:100%;height:100%"></div></div>
+    <script>
+      addEventListener('DOMContentLoaded',()=>{
+        const chart=echarts.init(document.getElementById('c'),null,{renderer:'svg'});
+        window.__deckECharts.register(chart,function(c){
+          return {
+            tooltip:{trigger:'axis',axisPointer:{type:'shadow'}},
+            legend:{data:['基线(无上下文)','上下文重排(LLM)'],textStyle:{color:c['--text-2']},top:0},
+            grid:{left:60,right:30,top:50,bottom:40},
+            xAxis:{type:'category',data:['总体','科技','日常聊天','工作办公','新闻资讯','文学写作'],
+              axisLabel:{color:c['--text-2'],fontSize:15},axisLine:{lineStyle:{color:c['--border']}}},
+            yAxis:{type:'value',max:50,axisLabel:{color:c['--text-2'],formatter:'{value}%'},
+              splitLine:{lineStyle:{color:c['--border']}}},
+            series:[
+              {name:'基线(无上下文)',type:'bar',data:[24.3,28.6,20.0,23.3,30.0,20.0],
+                barWidth:40,itemStyle:{borderRadius:[8,8,0,0],color:c['--accent'],opacity:0.32}},
+              {name:'上下文重排(LLM)',type:'bar',data:[32.1,37.1,30.0,30.0,40.0,24.0],
+                barWidth:40,itemStyle:{borderRadius:[8,8,0,0],color:c['--accent']}}
+            ]
+          };
+        });
+        window.addEventListener('resize',()=>chart.resize());
+      });
+    </script>
+    <div class="notes">总体 top1:24.3% → 32.1%,绝对 +7.8pp,相对 +32%。五个领域无一例外都是正向:新闻 30→40、科技 29→37、聊天 20→30、办公 23→30、文学 20→24。浅色柱 = 基线,深色柱 = 上下文重排。</div>
+  </section>
+
+  <!-- 12. 典型案例 -->
+  <section class="slide" data-deck-label="典型案例">
+    <p class="kicker">Case Studies · 同音歧义全部被纠正</p>
+    <h2 class="h2">前文一到,错字让路</h2>
+    <div class="card mt-l" style="padding:4px 16px;margin-top:32px">
+      <table class="t">
+        <thead><tr><th>前文(已上屏)</th><th>目标句</th><th>基线 Top-1</th><th>重排 Top-1</th></tr></thead>
+        <tbody>
+          <tr><td>硬盘的读取速度决定了开机时间。</td><td>固态硬盘比机械硬盘快很多倍</td><td class="bad-cand">…快很多被</td><td class="good-cand">…快很多倍</td></tr>
+          <tr><td>楼上的装修声吵得没法睡。</td><td>周末也不让人休息实在过分</td><td class="bad-cand">…休息室在过分</td><td class="good-cand">…实在过分</td></tr>
+          <tr><td>我表哥下个月结婚。</td><td>婚礼定在老家办酒席三十桌</td><td class="bad-cand">婚礼定在老加班…</td><td class="good-cand">婚礼定在老家办…</td></tr>
+          <tr><td>粮食产量再创新高。</td><td>科技种田让农民的收入稳步提高</td><td class="bad-cand">科技中天…</td><td class="good-cand">科技种田…</td></tr>
+          <tr><td>列车缓缓驶出站台。</td><td>窗外的田野在暮色中渐渐模糊</td><td class="bad-cand">…中间件模糊</td><td class="good-cand">…渐渐模糊</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="dim" style="margin-top:18px;font-size:14px">错误类型全是同音混淆:"倍/被""实/室""家/加""田/天""渐/间"——每一个都由前文唯一确定。</p>
+    <div class="notes">念两个最典型的:休息室/实在、老家办/老加班。基线选错的词在语义上完全不通,但对纯词频模型来说它们频率更高;LLM 结合前文后全部纠正。</div>
+  </section>
+
+  <!-- 13. 关键发现 -->
+  <section class="slide" data-deck-label="关键发现">
+    <p class="kicker">Findings</p>
+    <h2 class="h2">两个关键发现,决定下一步方向</h2>
+    <div class="grid g4 mt-l anim-stagger-list" data-anim-target style="margin-top:44px">
+      <div class="card"><p class="eyebrow">发现一 · 重排精度</p><div style="font-size:60px;font-weight:800"><span class="counter gradient-text" data-to="100">0</span>%</div><p class="dim">进入基线 top-10 的目标句,重排后 <b>100%</b> 被提到第一位(45/45)</p></div>
+      <div class="card"><p class="eyebrow">发现二 · 召回瓶颈</p><div style="font-size:60px;font-weight:800"><span class="counter gradient-text" data-to="32">0</span>%</div><p class="dim">但只有 32% 的目标句进入基线 top-10——瓶颈已转移到解码器召回</p></div>
+      <div class="card"><p class="eyebrow">相对提升</p><div style="font-size:60px;font-weight:800"><span class="counter" data-to="32">0</span>%</div><p class="dim up">Top-1:24.3% → 32.1%</p></div>
+      <div class="card"><p class="eyebrow">重排延迟</p><div style="font-size:60px;font-weight:800"><span class="counter" data-to="57">0</span>ms</div><p class="dim">10 候选单批 · GPU fp16 实测</p></div>
+    </div>
+    <p class="lede" style="margin-top:36px;text-align:center">结论:重排器接近完美 → <b>解码召回每提高 1 条,top1 几乎白捡 1 条</b>。M2 主攻召回。</p>
+    <div class="notes">最重要的发现是左边两张卡的组合:重排器在候选池内几乎不出错,所以整条链路的准确率上界由解码器的 top-10 召回决定。这正是 M2 的最大杠杆。</div>
+  </section>
+
+  <!-- 14. 路线图 -->
+  <section class="slide" data-deck-label="下一步路线">
+    <p class="kicker">Roadmap</p>
+    <h2 class="h2">M1 验证通过,按既定路线推进</h2>
+    <div class="rm">
+      <div class="col now">
+        <span class="tag">NEXT · M2</span>
+        <h4>解码器升级</h4>
+        <ul><li>句内 bigram + 更优打分</li><li>top-10 召回 32% → 60%+</li><li>int8 量化压延迟</li></ul>
+      </div>
+      <div class="col">
+        <span class="tag">THEN · M3</span>
+        <h4>接入输入法壳</h4>
+        <ul><li>首选 Rime/Weasel 二开</li><li>自定义 Translator 接入重排</li><li>备选:自研 TSF</li></ul>
+      </div>
+      <div class="col">
+        <span class="tag">THEN · M4</span>
+        <h4>个性化学习</h4>
+        <ul><li>用户词库实时回流</li><li>语料增量微调</li></ul>
+      </div>
+      <div class="col">
+        <span class="tag">VISION</span>
+        <h4>产品化</h4>
+        <ul><li>安装器 + 代码签名</li><li>云同步(可选)</li><li>分领域自适应</li></ul>
+      </div>
+    </div>
+    <div class="notes">M2 是当前杠杆最大的一步:召回上去了,top1 有望到 55%+。M3 框架选型(Rime vs TSF)届时再定。</div>
+  </section>
+
+  <!-- 15. 致谢 -->
+  <section class="slide center tc" data-deck-label="致谢">
+    <h1 class="h1" style="font-size:140px;line-height:1"><span class="gradient-text">谢谢</span></h1>
+    <p class="lede" style="margin-top:24px">前文决定候选——这条路线,已被验证。</p>
+    <div class="deck-footer"><span class="dim2">IME 项目组 · M1 汇报</span><span class="slide-number" data-current="15" data-total="15"></span></div>
+    <div class="notes">收尾:欢迎提问。附录可现场演示 demo.py 交互对比。</div>
+  </section>
+
+</deck-stage>
+<script src="./_shared/runtime.js"></script>
+</body></html>

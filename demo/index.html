@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>上下文感知拼音输入法 · M1 交互演示</title>
+<style>
+:root{
+  --bg:#0f1117;--bg2:#161b28;--panel:#1a2130;--panel2:#202838;
+  --text:#e6e9f2;--muted:#8b93a7;--line:#2a3348;
+  --accent:#7aa2f7;--accent2:#bb9af7;--green:#9ece6a;--red:#f7768e;--orange:#e0af68;
+  --mono:"Cascadia Code",Consolas,"JetBrains Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-size:14px;line-height:1.6}
+.wrap{max-width:1280px;margin:0 auto;padding:24px 28px 60px}
+header{padding:18px 0 6px}
+header h1{font-size:22px;font-weight:700;letter-spacing:.01em}
+header h1 b{color:var(--accent)}
+header .sub{color:var(--muted);font-size:13px;margin-top:4px}
+header .sub code{font-family:var(--mono);color:var(--green);font-size:12px}
+.grid{display:grid;grid-template-columns:430px 1fr;gap:20px;margin-top:18px;align-items:start}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px}
+.panel h3{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.12em;margin-bottom:12px;font-weight:600}
+label{display:block;font-size:12px;color:var(--muted);margin:14px 0 6px}
+label:first-of-type{margin-top:0}
+textarea,input[type=text]{width:100%;background:var(--bg2);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:10px 12px;font-size:15px;resize:vertical;outline:none;transition:border-color .15s}
+textarea:focus,input[type=text]:focus{border-color:var(--accent)}
+#py{font-family:var(--mono);font-size:17px;letter-spacing:.06em}
+.hint{font-size:11px;color:var(--muted);margin-top:5px}
+.opts{display:flex;gap:14px;align-items:center;margin:14px 0}
+.toggle{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text);cursor:pointer;user-select:none}
+.toggle input{accent-color:var(--accent);width:15px;height:15px}
+button{background:var(--accent);color:#0f1117;border:none;border-radius:8px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;transition:filter .15s}
+button:hover{filter:brightness(1.12)}
+button.ghost{background:transparent;color:var(--muted);border:1px solid var(--line);font-weight:500;padding:9px 14px}
+button.ghost:hover{color:var(--text);border-color:var(--accent)}
+.examples{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.examples button{background:var(--panel2);color:var(--text);border:1px solid var(--line);padding:6px 12px;font-size:12px;font-weight:500;border-radius:999px}
+.examples button:hover{border-color:var(--accent);color:var(--accent)}
+/* 流水线步骤 */
+.step{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px;padding:14px 16px;margin-bottom:12px;animation:slidein .28s ease both}
+.step:nth-child(2){animation-delay:.06s}.step:nth-child(3){animation-delay:.12s}
+@keyframes slidein{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.step .head{display:flex;align-items:center;gap:10px}
+.step .head .ic{font-size:18px}
+.step .head .nm{font-weight:700;font-size:15px}
+.step .head .ms{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--green);background:rgba(158,206,106,.1);border:1px solid rgba(158,206,106,.3);border-radius:999px;padding:2px 10px}
+.step .io{margin-top:10px}
+.step .io .lab{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em}
+.step .io .val{font-size:13px;margin-top:3px;color:var(--text)}
+.step .io .out{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin-top:4px;font-size:13px;word-break:break-all}
+.syl{display:inline-block;font-family:var(--mono);background:rgba(122,162,247,.12);color:var(--accent);border-radius:4px;padding:1px 6px;margin:2px 4px 2px 0;font-size:13px}
+.cand-line{display:flex;gap:8px;align-items:baseline;padding:3px 0;font-size:14px}
+.cand-line .rk{font-family:var(--mono);color:var(--muted);font-size:11px;width:26px;flex:none}
+.cand-line .sc{font-family:var(--mono);color:var(--muted);font-size:11px;margin-left:auto}
+.cand-line .mv{font-family:var(--mono);font-size:11px;margin-left:8px}
+.mv.up{color:var(--green)}.mv.dn{color:var(--red)}.mv.keep{color:var(--muted)}
+/* 候选对比 */
+.compare{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:6px}
+.cbox{background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.cbox h4{font-size:12px;color:var(--muted);margin-bottom:8px;font-weight:600}
+.cbox.rr{border-color:rgba(158,206,106,.4)}
+.cbox .cand-line.best{background:rgba(158,206,106,.08);border-radius:6px;padding:3px 8px;margin:0 -8px}
+.cand-line .cand{font-size:16px}
+.cand-line.best .cand{color:var(--green);font-weight:700}
+.totalbar{display:flex;align-items:center;gap:10px;margin-top:14px;padding:10px 14px;background:rgba(122,162,247,.07);border:1px solid rgba(122,162,247,.25);border-radius:8px}
+.totalbar .tms{font-family:var(--mono);color:var(--accent);font-weight:700;font-size:15px}
+.totalbar .dsc{color:var(--muted);font-size:12px}
+.note{font-size:11px;color:var(--muted);margin-top:8px}
+.empty{color:var(--muted);text-align:center;padding:40px 0;font-size:13px}
+.verdict{margin-top:12px;font-size:13px}
+.verdict.ok{color:var(--green)}.verdict.no{color:var(--orange)}
+#livebar{position:sticky;bottom:12px;margin-top:14px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 14px;display:none;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+#livebar .lv{display:flex;gap:8px;align-items:baseline}
+#livebar .cand{font-size:16px}
+#livebar .cand.first{color:var(--green);font-weight:700}
+.spin{display:none;font-size:12px;color:var(--accent);margin-left:auto;font-family:var(--mono)}
+.spin.on{display:inline}
+@media(max-width:1080px){.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>上下文感知拼音输入法 · <b>M1 交互演示</b></h1>
+    <div class="sub">词库:自建 <code>261,483</code> 词条(jieba 词典拼音化 + 单字先验)· 重排模型:<code>Qwen2.5-0.5B</code> 本地 GPU 推理 · 微软拼音词库为闭源格式,不可直接使用</div>
+  </header>
+
+  <div class="grid">
+    <!-- 左:输入区 -->
+    <div class="panel">
+      <h3>① 模拟输入区</h3>
+      <label>前文(已上屏的上下文,参与重排)</label>
+      <textarea id="ctx" rows="2" placeholder="例如:股票市场今天波动很大。">股票市场今天波动很大。</textarea>
+      <label>拼音输入(无声调,连续字母)</label>
+      <input type="text" id="py" value="zhezhigupiaolianxusantianchixushengzhi" spellcheck="false">
+      <div class="hint">连续输入,由引擎自动切分音节。回车 = 运行流水线。</div>
+      <div class="opts">
+        <label class="toggle"><input type="checkbox" id="usellm" checked>启用 LLM 上下文重排</label>
+        <button id="run">运行流水线 ▶</button>
+        <span class="spin" id="spin">⟳ 运行中…</span>
+      </div>
+      <label>快捷示例(基线全错、重排全对的典型场景)</label>
+      <div class="examples" id="ex"></div>
+      <div id="livebar"><span style="color:var(--muted);font-size:11px;letter-spacing:.1em">实时候选</span><div class="lv" id="lv"></div></div>
+    </div>
+
+    <!-- 右:流水线 -->
+    <div class="panel">
+      <h3>② 流水线步骤(输入 → 输出 → 耗时)</h3>
+      <div id="pipe"><div class="empty">在左侧点击「运行流水线」,这里会逐步展示每个环节的输入、输出与耗时。</div></div>
+      <div id="final"></div>
+    </div>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let examples=[];
+async function api(path,body){
+  const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:undefined);
+  return r.json();
+}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function fmt(v){return v==null?'—':v.toFixed(2)+' ms'}
+
+// 步骤卡渲染
+function stepCard(s){
+  let out='';
+  if(s.name==='音节切分'){
+    out='<div class="out">'+s.output.map(x=>'<span class="syl">'+esc(x)+'</span>').join('')+'</div>';
+  }else if(s.name==='词格解码(基线)'){
+    out='<div class="out"><div class="cand-line best"><span class="rk">top1</span><span class="cand">'+esc(s.output[0]||'')+'</span></div>'
+       +'<div class="note">top2~10:'+esc(s.output.slice(1,10).join(' / '))+'</div>'
+       +(s.note?'<div class="note">'+esc(s.note)+'</div>':'')+'</div>';
+  }else{
+    out='<div class="out">'+s.output.map(r=>{
+      const mv=r.to<r.from?'<span class="mv up">↑'+(r.from-r.to)+'</span>':(r.to>r.from?'<span class="mv dn">↓'+(r.to-r.from)+'</span>':'<span class="mv keep">—</span>');
+      return '<div class="cand-line'+(r.to===1?' best':'')+'"><span class="rk">'+r.to+'</span><span class="cand">'+esc(r.cand)+'</span><span class="mv">'+mv+'</span><span class="sc">'+r.score.toFixed(2)+'</span></div>';
+    }).join('')+(s.note?'<div class="note">'+esc(s.note)+'</div>':'')+'</div>';
+  }
+  return '<div class="step"><div class="head"><span class="ic">'+s.icon+'</span><span class="nm">'+esc(s.name)+'</span><span class="ms">'+fmt(s.ms)+'</span></div>'
+    +'<div class="io"><div class="lab">输入</div><div class="val">'+esc(s.input)+'</div>'
+    +'<div class="lab" style="margin-top:8px">输出</div>'+out+'</div></div>';
+}
+
+function render(d){
+  $('pipe').innerHTML=d.steps.map(stepCard).join('');
+  const b=d.baseline||[],r=d.rerank||[];
+  let html='<div class="totalbar"><span class="dsc">流水线总耗时</span><span class="tms">'+fmt(d.total_ms)+'</span><span class="dsc">'+(b.length?'基线 top1 → 重排 top1':'')+'</span></div>';
+  if(b.length){
+    const agree=b[0]===r[0];
+    html+='<div class="compare">'
+      +'<div class="cbox"><h4>基线 Top-5(无上下文)</h4>'+b.slice(0,5).map((c,i)=>'<div class="cand-line'+(i===0?' best':'')+'"><span class="rk">'+(i+1)+'</span><span class="cand">'+esc(c)+'</span></div>').join('')+'</div>'
+      +'<div class="cbox rr"><h4>上下文重排 Top-5</h4>'+r.slice(0,5).map((c,i)=>{
+          const j=b.indexOf(c);const mv=j>i?'<span class="mv up">↑'+(j-i)+'</span>':(j<i&&j>=0?'<span class="mv dn">↓'+(i-j)+'</span>':'<span class="mv keep">新</span>');
+          return '<div class="cand-line'+(i===0?' best':'')+'"><span class="rk">'+(i+1)+'</span><span class="cand">'+esc(c)+'</span><span class="mv">'+mv+'</span></div>';
+        }).join('')+'</div>'
+      +'</div>'
+      +'<div class="verdict '+(agree?'no':'ok')+'">'+(agree?'两个引擎给出相同 top1——本例歧义不大,或前文未提供区分信息。':'重排改变了首选:「'+esc(b[0])+'」→「'+esc(r[0])+'」——上下文生效。')+'</div>';
+  }
+  $('final').innerHTML=html;
+}
+
+async function run(){
+  const py=$('py').value.trim();
+  if(!py)return;
+  $('spin').classList.add('on');
+  const t0=performance.now();
+  try{
+    const d=await api('/api/candidates',{context:$('ctx').value,pinyin:py,use_llm:$('usellm').checked});
+    render(d);
+    if(d.rerank&&d.rerank.length)showLive(d.rerank.slice(0,3));
+  }catch(e){$('pipe').innerHTML='<div class="empty">请求失败:'+e.message+'</div>';}
+  $('spin').classList.remove('on');
+  console.log('front-end roundtrip',(performance.now()-t0).toFixed(0),'ms');
+}
+
+function showLive(top3){
+  const bar=$('livebar');bar.style.display='block';
+  $('lv').innerHTML=top3.map((c,i)=>'<span class="cand'+(i===0?' first':'')+'">'+(i+1)+'. '+esc(c)+'</span>').join('');
+}
+
+// 示例按钮
+async function loadExamples(){
+  examples=await api('/api/examples');
+  $('ex').innerHTML=examples.map((e,i)=>'<button data-i="'+i+'">'+esc(e.title)+'</button>').join('');
+}
+$('ex').addEventListener('click',e=>{
+  const i=e.target.dataset.i;if(i==null)return;
+  const ex=examples[i];
+  $('ctx').value=ex.context;$('py').value=ex.pinyin;run();
+});
+$('run').addEventListener('click',run);
+$('py').addEventListener('keydown',e=>{if(e.key==='Enter')run()});
+loadExamples();
+</script>
+</body>
+</html>
