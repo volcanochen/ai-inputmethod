@@ -43,7 +43,7 @@ local function translate(input, seg, env)
   -- 两阶段协议:S=base(词格解码,毫秒级先出)/S=final(LLM 重排完成替换)
   -- 窗口内拿到 final 用 final;超时只有 base 也 yield 基线候选(单字/新桶不再空窗)
   write_file(BRIDGE .. "\\request.txt", input .. "\n")
-  local cands, ms, xctx = {}, nil, nil
+  local cands, ms, xctx, stage_out = {}, nil, nil, nil
   local deadline = os.clock() + 0.12
   while os.clock() < deadline do
     local resp = read_file(BRIDGE .. "\\response.txt")
@@ -60,6 +60,7 @@ local function translate(input, seg, env)
         end
         ms = resp:match("\nMS=([^\r\n]+)")
         xctx = resp:match("\nX=([^\r\n]+)")
+        stage_out = stage
         cands = cur
         if stage == nil or stage == "final" then break end
       end
@@ -73,6 +74,9 @@ local function translate(input, seg, env)
       comment = comment .. " ⚡" .. (ms or "?") .. "ms"
       if xctx and #xctx > 0 then
         comment = comment .. " · 前文:" .. xctx
+        if stage_out == "base" then
+          comment = comment .. "(AI计算中)"
+        end
       end
     end
     yield(Candidate("ai", seg.start, seg._end, c.text, comment))

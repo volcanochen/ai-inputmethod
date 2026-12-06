@@ -293,9 +293,12 @@ def _ime_stage_rerank(baseline, ctrl_text: str = ""):
     t0 = time.perf_counter()
     final = list(baseline)
     if baseline and context:
+        # 只重排基线前 10(batch 10 图桶常热,final 更快回到 Lua 窗口内);
+        # AI 从中选出第一页 5 个,翻页内容由基线序补齐
+        pool = baseline[:10]
         with _ENGINE_LOCK:
-            scores = RR.score_batch(context, baseline)
-        ranked = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
+            scores = RR.score_batch(context, pool)
+        ranked = [c for _, c in sorted(zip(scores, pool), key=lambda x: -x[0])]
         ai = ranked[:5]
         final = (ai + [c for c in baseline if c not in ai])[:20]
     ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -307,14 +310,15 @@ def _ime_lines(cands, ai_n: int = 5):
     return [(c, ("AI·" if i < ai_n else "频·") + str(i + 1)) for i, c in enumerate(cands)]
 
 
-def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = ""):
-    """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + C= 候选行"""
+def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", ai_n: int = 5):
+    """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + C= 候选行。
+    base 阶段 ai_n=0(纯词频,注释 频·n)且带 X= 当前上下文(注释标 AI计算中)。"""
     tmp = RESP_F + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(f"p={req}\nMS={ms}\nS={stage}\n")
         if xctx:
             f.write(f"X={xctx}\n")
-        for t, n in _ime_lines(cands):
+        for t, n in _ime_lines(cands, ai_n):
             f.write(f"C={t}\t{n}\n")
     os.replace(tmp, RESP_F)
 
@@ -328,7 +332,7 @@ def ime_translate(p: str):
     final, ms2, ctx_used = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
-    out = [f"{t}\t{n}" for t, n in _ime_lines(final)]
+    out = [f"{t}\t{n}" for t, n in _ime_lines(final, 5 if ctx_used else 0)]
     if ctx_used:
         out.append(f"X={ctx_used[-30:]}")
     out.append(f"MS\t{ms}")
@@ -402,9 +406,11 @@ def _ime_bridge_worker():
                     baseline, ms1 = _ime_stage_decode(req)
                     ctrl_text = CUR_CTRL.get("text", "")
                     _last_req_ts = time.time()
-                    # 基线立即写(2ms),LLM 重排放后台线程——看门狗永不被阻塞,
-                    # 新按键的基线总能在 Lua 窗口内到达(修复候选窗偶发消失)
-                    _write_bridge_resp(req, "base", ms1, baseline)
+                    # 基线立即写(2ms,词频序注释 频·n,带当前上下文标 AI计算中);
+                    # LLM 重排放后台线程——看门狗永不被阻塞,新按键的基线总能在
+                    # Lua 窗口内到达(修复候选窗偶发消失);final 赶上则整体替换
+                    _write_bridge_resp(req, "base", ms1, baseline,
+                                       ctrl_text[-30:], ai_n=0)
                     last_key = key
 
                     def _finalize(req=req, baseline=baseline, ms1=ms1, ctrl_text=ctrl_text):
