@@ -143,6 +143,38 @@ class Decoder:
         words = sorted(self.by_initial.get((q_init, len(syls)), []), key=lambda x: -x[1])
         return [w for w, _, _ in words[:limit]]
 
+    def words_for_segments(self, segs, limit=20):
+        """混合段查询:单字母段=声母(任意同声母音节);zh/ch/sh 段=声母组
+        (前缀匹配:sh 可展开 she/shen/shang…);其余段=完整音节全等。
+        用于 shme=["sh","me"]→什么(说明 shuo+ming 的第二音节 ming≠me 被剔除)。"""
+        if not segs:
+            return []
+        q_init = "".join(s[0] if len(s) > 1 else s for s in segs)
+        out = []
+        for w, fr, wpy in self.by_initial.get((q_init, len(segs)), []):
+            wsyls = self.syl_cache.get(wpy)
+            if wsyls is None:
+                wsyls = self.syl_cache[wpy] = split_syllables(wpy)
+            if len(wsyls) != len(segs):
+                continue
+            ok = True
+            for seg, ws in zip(segs, wsyls):
+                if len(seg) == 1:
+                    if ws[0] != seg:
+                        ok = False
+                        break
+                elif seg in ("zh", "ch", "sh"):
+                    if not ws.startswith(seg):
+                        ok = False
+                        break
+                elif ws != seg:
+                    ok = False
+                    break
+            if ok:
+                out.append((w, fr))
+        out.sort(key=lambda x: -x[1])
+        return [w for w, _ in out[:limit]]
+
     def decode(self, text_or_syls, topk=10):
         """输入:中文目标句(自动转拼音)或音节列表;返回 topk 个候选句(得分降序,去重)"""
         if isinstance(text_or_syls, str):

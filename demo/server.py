@@ -220,9 +220,34 @@ def _get_ocr_engine():
     return _OCR_STATE["engine"]
 
 
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+                ("hwndCapture", wintypes.HWND), ("hwndImeInUse", wintypes.HWND),
+                ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+
+
+def _caret_rect():
+    """前台线程光标屏幕坐标(GUITHREADINFO);拿不到返回 None"""
+    try:
+        ti = _GUITHREADINFO()
+        ti.cbSize = ctypes.sizeof(ti)
+        if not _user32.GetGUIThreadInfo(0, ctypes.byref(ti)) or not ti.hwndCaret:
+            return None
+        rc = ti.rcCaret
+        if rc.left == rc.right and rc.top == rc.bottom:
+            return None
+        pt = wintypes.POINT(0, 0)
+        _user32.ClientToScreen(ti.hwndCaret, ctypes.byref(pt))
+        return (pt.x + rc.left, pt.y + rc.top)
+    except Exception:
+        return None
+
+
 def _ocr_window_top(hwnd) -> str:
     """OCR 目标窗口自身内容:PrintWindow 渲染(只取当前进程窗口,不被遮挡的
-    其他窗口污染),裁客户区顶部 800x300(候选窗通常在光标下方,少遮挡)"""
+    其他窗口污染)。裁剪区域优先按光标位置(光标上方一行),退化到客户区顶部;
+    区域内含菜单栏时识别质量差,故带来源标签让用户可判断。"""
     eng = _get_ocr_engine()
     if eng is None or not hwnd:
         return ""
@@ -239,6 +264,13 @@ def _ocr_window_top(hwnd) -> str:
         cpt = wintypes.POINT(0, 0)
         _user32.ClientToScreen(hwnd, _c.byref(cpt))
         ox, oy = max(0, cpt.x - wr.left), max(0, cpt.y - wr.top)
+        # 裁剪区:优先光标上方一行(GUITHREADINFO 光标屏幕坐标 → 窗口内坐标),
+        # 拿不到光标再退化到客户区顶部
+        caret = _caret_rect()
+        if caret:
+            cx, cy = caret[0] - wr.left, caret[1] - wr.top
+            ox = max(0, cx - 250)
+            oy = max(0, cy - 270)
         cw = min(w - ox, 800)
         ch = min(h - oy, 300)
         if cw < 50 or ch < 30:
@@ -416,14 +448,23 @@ def _uia_worker():
                 except Exception:
                     text = ""
                 dbg["len"] = len(text)
+                if text:
+                    CUR_CTRL["src"] = "UIA"
                 if not text:
                     text = _wm_gettext(hwnd)
                     if text:
+                        CUR_CTRL["src"] = "WM"
                         dbg["how"] = dbg.get("how", "") + "+WM_GETTEXT"
                 if not text and hwnd:
                     # UIA/WM_GETTEXT 都读不到(经常发生)→ 截图 OCR 兜底
                     dbg["uia_failed"] = True
-                    text = _ocr_maybe(hwnd, dbg, time.time() - _last_req_ts < 2)
+                    CUR_CTRL["ocr_busy"] = True
+                    try:
+                        text = _ocr_maybe(hwnd, dbg, time.time() - _last_req_ts < 2)
+                    finally:
+                        CUR_CTRL["ocr_busy"] = False
+                    if text:
+                        CUR_CTRL["src"] = "OCR"
                 text = (text or "")[-CTX_TAIL:]
                 dbg["tail"] = text[:30]
                 CUR_CTRL["dbg"] = dbg
@@ -490,11 +531,12 @@ def _ime_stage_decode(pinyin_raw: str):
                 if w not in seen:
                     pref.append(w)
                     seen.add(w)
-    # 变体 C:sh(en)+me 类混合缩写(shme→什么/shenhui),声母序列查补充池
+    # 变体 C:sh(en)+me 类混合缩写(shme→什么),混合段校验:
+    # zh/ch/sh 段前缀匹配、完整音节段全等(说明 shuo+ming 被剔除)
     if 3 <= len(pinyin) <= 8:
         alt2 = _sh_variant(pinyin)
         if len(alt2) <= 4 and alt2 != syls:
-            for w in DEC.initial_words(alt2, 8):
+            for w in DEC.words_for_segments(alt2, 8):
                 if w not in seen:
                     pref.append(w)
                     seen.add(w)
@@ -567,8 +609,9 @@ def ime_translate(p: str):
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
     out = [f"{t}\t{n}" for t, n in _ime_lines(final, 5 if ctx_used else 0)]
-    if ctx_used:
-        out.append(f"X={ctx_used[-30:]}")
+    xtag = _ctx_tag(ctx_used, CUR_CTRL.get("src", ""))
+    if xtag:
+        out.append(f"X={xtag}")
     out.append(f"MS\t{ms}")
     return PlainTextResponse("\n".join(out))
 
@@ -621,6 +664,15 @@ for _f in (REQ_F, RESP_F, COMMIT_F):
         open(_f, "w", encoding="utf-8").close()
 
 
+def _ctx_tag(ctx_used, src=""):
+    """X 行加来源标签([UIA]/[OCR]/[WM]/[注入]),让用户知道前文出处"""
+    if ctx_used and IME["override"]:
+        return "[注入]" + ctx_used[-30:]
+    if ctx_used and src:
+        return f"[{src}]" + ctx_used[-30:]
+    return ctx_used
+
+
 def _ime_bridge_worker():
     last_key = None
     commit_off = 0
@@ -646,6 +698,7 @@ def _ime_bridge_worker():
                 if req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
                     ctrl_text = CUR_CTRL.get("text", "")
+                    ctrl_src = CUR_CTRL.get("src", "")
                     _last_req_ts = time.time()
                     last_key = key
                     _latest_key = key
@@ -657,15 +710,18 @@ def _ime_bridge_worker():
                             _last_rerank_ms = ms2
                             ms = round(ms1 + ms2, 1)
                             _write_bridge_resp(req, "final", ms, final,
-                                               ctx_used[-30:], ai_n=5 if ctx_used else 0)
+                                               _ctx_tag(ctx_used, ctrl_src),
+                                               ai_n=5 if ctx_used else 0)
                             IME["last_ms"] = ms
                     if final is None:
                         # 慢路径(锁忙/上次重排 >120ms):基线立即写,LLM 后台算完替换
+                        bx = _ctx_tag(ctrl_text, ctrl_src) or (
+                            "[OCR截屏中…]" if CUR_CTRL.get("ocr_busy") else "")
                         _write_bridge_resp(req, "base", ms1, baseline[:20],
-                                           ctrl_text[-30:], ai_n=0)
+                                           bx, ai_n=0)
 
                         def _finalize(req=req, baseline=baseline, ms1=ms1,
-                                      ctrl_text=ctrl_text, key=key):
+                                      ctrl_text=ctrl_text, ctrl_src=ctrl_src, key=key):
                             # 连打时跳过积压请求,只算最新——保证最后一键的 final
                             # 及时算完(用户停止输入时,首选一定是 AI 排序结果)
                             if key != _latest_key:
@@ -676,7 +732,7 @@ def _ime_bridge_worker():
                                     _last_rerank_ms = min(ms2, 150)
                                     ms = round(ms1 + ms2, 1)
                                     _write_bridge_resp(req, "final", ms, f2,
-                                                       ctx_used[-30:],
+                                                       _ctx_tag(ctx_used, ctrl_src),
                                                        ai_n=5 if ctx_used else 0)
                                     IME["last_ms"] = ms
                             except Exception:
