@@ -234,12 +234,14 @@ async function m3run(){
     await api('/api/ime/override',{override:$('m3ov').value.trim()});
     const r=await fetch('/api/ime/translate?p='+encodeURIComponent(p));
     const txt=await r.text();
-    let ms='';
-    m3top=txt.split(/\r?\n/).filter(l=>l&&!l.startsWith('MS\t')).map(l=>{
+    let ms='',xctx='';
+    m3top=txt.split(/\r?\n/).filter(l=>l&&!l.startsWith('MS\t')&&!l.startsWith('X=')).map(l=>{
       const i=l.indexOf('\t');return i<0?l:l.slice(0,i);
     });
     const m=txt.match(/MS\t(\S+)/);if(m)ms=m[1];
-    $('m3cands').innerHTML=m3top.map((c,i)=>'<div class="cand-line'+(i===0?' best':'')+'"><span class="rk">'+(i+1)+'</span><span class="cand">'+esc(c)+'</span>'+(i===0?'<span class="sc">⚡'+ms+'ms</span>':'')+'</div>').join('');
+    const x=txt.match(/X=([^\r\n]+)/);if(x)xctx=x[1];
+    $('m3cands').innerHTML=(xctx?'<div class="note" style="margin:0 0 6px">本次重排使用前文:'+esc(xctx)+'</div>':'')
+      +m3top.map((c,i)=>'<div class="cand-line'+(i===0?' best':'')+'"><span class="rk">'+(i+1)+'</span><span class="cand">'+esc(c)+'</span>'+(i===0?'<span class="sc">⚡'+ms+'ms</span>':'')+'</div>').join('');
   }catch(e){$('m3cands').textContent='请求失败:'+e.message}
   $('m3spin').classList.remove('on');
 }

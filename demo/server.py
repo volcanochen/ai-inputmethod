@@ -184,7 +184,8 @@ def _ime_stage_decode(pinyin_raw: str):
 
 
 def _ime_stage_rerank(baseline):
-    """阶段2:LLM 上下文重排(约 15~40ms,新桶首查 300ms+;无前文时跳过)"""
+    """阶段2:LLM 上下文重排(约 15~40ms,新桶首查 300ms+;无前文时跳过)。
+    返回 (结果, 耗时, 实际参与重排的前文)"""
     context = IME["override"] or IME["ctx"]
     IME["last_ctx"] = context
     t0 = time.perf_counter()
@@ -194,18 +195,20 @@ def _ime_stage_rerank(baseline):
             scores = RR.score_batch(context, baseline)
         final = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
     ms = round((time.perf_counter() - t0) * 1000, 1)
-    return final, ms
+    return final, ms, context
 
 
 def _ime_lines(cands):
     return [(c, "AI" if i == 0 else f"第{i + 1}") for i, c in enumerate(cands)]
 
 
-def _write_bridge_resp(req: str, stage: str, ms: float, cands):
-    """原子写桥响应;p/MS/S 三行头 + C= 候选行"""
+def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = ""):
+    """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + C= 候选行"""
     tmp = RESP_F + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(f"p={req}\nMS={ms}\nS={stage}\n")
+        if xctx:
+            f.write(f"X={xctx}\n")
         for t, n in _ime_lines(cands):
             f.write(f"C={t}\t{n}\n")
     os.replace(tmp, RESP_F)
@@ -213,14 +216,16 @@ def _write_bridge_resp(req: str, stage: str, ms: float, cands):
 
 @app.get("/api/ime/translate")
 def ime_translate(p: str):
-    """Lua Translator 兼容通道(同步两阶段):返回纯文本行 "候选\t注释",末行 MS\t<总耗时>"""
+    """Lua Translator 兼容通道(同步两阶段):返回纯文本候选行,含 X=使用前文,末行 MS"""
     if not p.strip():
         return PlainTextResponse("MS\t0")
     baseline, ms1 = _ime_stage_decode(p)
-    final, ms2 = _ime_stage_rerank(baseline)
+    final, ms2, ctx_used = _ime_stage_rerank(baseline)
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
     out = [f"{t}\t{n}" for t, n in _ime_lines(final)]
+    if ctx_used:
+        out.append(f"X={ctx_used[-30:]}")
     out.append(f"MS\t{ms}")
     return PlainTextResponse("\n".join(out))
 
@@ -289,12 +294,21 @@ def _ime_bridge_worker():
                 key = f"{req}|{IME['ver']}|{IME['override'] or ''}"
                 if req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
+                    # 基线立即写(2ms),LLM 重排放后台线程——看门狗永不被阻塞,
+                    # 新按键的基线总能在 Lua 窗口内到达(修复候选窗偶发消失)
                     _write_bridge_resp(req, "base", ms1, baseline)
-                    final, ms2 = _ime_stage_rerank(baseline)
-                    ms = round(ms1 + ms2, 1)
-                    _write_bridge_resp(req, "final", ms, final)
-                    IME["last_ms"] = ms
                     last_key = key
+
+                    def _finalize(req=req, baseline=baseline, ms1=ms1):
+                        try:
+                            final, ms2, ctx_used = _ime_stage_rerank(baseline)
+                            ms = round(ms1 + ms2, 1)
+                            _write_bridge_resp(req, "final", ms, final, ctx_used[-30:])
+                            IME["last_ms"] = ms
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_finalize, daemon=True).start()
         except Exception:
             pass
         time.sleep(0.015)
