@@ -5,10 +5,12 @@
 启动:.venv\Scripts\python demo\server.py  →  http://127.0.0.1:8765
 项目约定:引擎/词库/模型的任何改动,都必须在此 demo 中可演示验证。
 """
+import ctypes
 import os
 import sys
 import threading
 import time
+from ctypes import wintypes
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "ime-prototype", "src")))
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
@@ -158,9 +160,51 @@ def index():
 # ---------------- M3: IME 通道(Rime/lua_translator 经 HTTP 调用) ----------------
 # 前文滑窗 = 经本输入法上屏的文本持续回流(commit);override 供外部注入(如 demo 演示
 # 外部应用文本场景;UIA 自动读取留作 M3.5)
-IME = {"ctx": "", "ver": 0, "override": None, "last_ms": 0.0, "last_ctx": ""}
-IME_CTX_MAX = 200  # 前文滑窗字符数(与 LLMReranker 96 token 窗口对应,留余量)
+IME = {"ver": 0, "override": None, "last_ms": 0.0, "last_ctx": "", "win_key": ""}
+IME_CTXS = {}  # 前文滑窗按前台窗口分桶:进程名|窗口标题 -> 末 N 字(用户反馈:不同输入框上下文必须隔离)
+IME_CTX_MAX = 200  # 每窗口前文滑窗字符数
+IME_WIN_MAX = 32  # 最多跟踪的窗口数(LRU 淘汰)
+
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+def get_focus_key() -> str:
+    """当前前台窗口标识 "进程名|窗口标题"(打字时前台窗口即输入目标)"""
+    try:
+        hwnd = _user32.GetForegroundWindow()
+        if not hwnd:
+            return "default"
+        n = _user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(n + 1)
+        _user32.GetWindowTextW(hwnd, buf, n + 1)
+        title = buf.value[:60]
+        pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        name = ""
+        h = _kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if h:
+            b = ctypes.create_unicode_buffer(260)
+            size = wintypes.DWORD(260)
+            if _kernel32.QueryFullProcessImageNameW(h, 0, b, ctypes.byref(size)):
+                name = os.path.basename(b.value)
+            _kernel32.CloseHandle(h)
+        return f"{name}|{title}" or "default"
+    except Exception:
+        return "default"
+
+
+def _ctx_get(key: str) -> str:
+    return IME_CTXS.get(key, "")
+
+
 _ENGINE_LOCK = threading.Lock()  # CUDA Graph 分桶缓存非线程安全,HTTP 与文件桥共用
+
+
+def _ctx_append(key: str, text: str):
+    IME_CTXS[key] = (_ctx_get(key) + text)[-IME_CTX_MAX:]
+    if len(IME_CTXS) > IME_WIN_MAX:
+        IME_CTXS.pop(next(iter(IME_CTXS)))
 
 
 def _ime_stage_decode(pinyin_raw: str):
@@ -183,10 +227,13 @@ def _ime_stage_decode(pinyin_raw: str):
     return baseline, ms
 
 
-def _ime_stage_rerank(baseline):
+def _ime_stage_rerank(baseline, win_key: str = None):
     """阶段2:LLM 上下文重排(约 15~40ms,新桶首查 300ms+;无前文时跳过)。
-    返回 (结果, 耗时, 实际参与重排的前文)"""
-    context = IME["override"] or IME["ctx"]
+    前文 = 当前前台窗口的独立滑窗(或外部注入);返回 (结果, 耗时, 实际使用的前文)"""
+    if win_key is None:
+        win_key = get_focus_key()
+    IME["win_key"] = win_key
+    context = IME["override"] or _ctx_get(win_key)
     IME["last_ctx"] = context
     t0 = time.perf_counter()
     final = list(baseline)
@@ -232,18 +279,19 @@ def ime_translate(p: str):
 
 @app.get("/api/ime/commit")
 def ime_commit(t: str):
-    """上屏回流:Lua commit_notifier 上报,追加到前文滑窗"""
+    """上屏回流(兼容 Lua 旧 HTTP 通道):追加到当前前台窗口的前文滑窗"""
     if t:
-        IME["ctx"] = (IME["ctx"] + t)[-IME_CTX_MAX:]
+        _ctx_append(get_focus_key(), t)
         IME["ver"] += 1
     return PlainTextResponse(f"ok ver={IME['ver']}")
 
 
 @app.get("/api/ime/context")
 def ime_context():
-    """前文滑窗状态(demo 展示)"""
-    return {"ctx": IME["ctx"], "ver": IME["ver"], "override": IME["override"],
-            "last_ms": IME["last_ms"], "last_ctx": IME["last_ctx"]}
+    """前文滑窗状态(demo 展示):当前前台窗口及其独立前文"""
+    wk = get_focus_key()
+    return {"ctx": _ctx_get(wk), "win_key": wk, "ver": IME["ver"], "override": IME["override"],
+            "last_ms": IME["last_ms"], "last_ctx": IME["last_ctx"], "windows": len(IME_CTXS)}
 
 
 class OverrideReq(BaseModel):
@@ -276,7 +324,7 @@ def _ime_bridge_worker():
     commit_off = 0
     while True:
         try:
-            # 上屏回流(增量读)
+            # 上屏回流(增量读):归入上屏发生时前台窗口的独立滑窗
             if os.path.exists(COMMIT_F):
                 with open(COMMIT_F, "r", encoding="utf-8", errors="ignore") as f:
                     f.seek(commit_off)
@@ -284,14 +332,15 @@ def _ime_bridge_worker():
                     commit_off = f.tell()
                 for chunk in data.splitlines():
                     if chunk:
-                        IME["ctx"] = (IME["ctx"] + chunk)[-IME_CTX_MAX:]
+                        _ctx_append(get_focus_key(), chunk)
                         IME["ver"] += 1
-            # 候选计算(请求或前文变化才算,只算最新);两阶段:基线先写,
+            # 候选计算(请求或前文/窗口变化才算,只算最新);两阶段:基线先写,
             # LLM 完成后替换——单字/新桶首查时 Lua 也能立即拿到基线候选
             if os.path.exists(REQ_F):
                 with open(REQ_F, "r", encoding="utf-8", errors="ignore") as f:
                     req = f.read().strip()
-                key = f"{req}|{IME['ver']}|{IME['override'] or ''}"
+                win = get_focus_key()
+                key = f"{req}|{IME['ver']}|{IME['override'] or ''}|{win}"
                 if req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
                     # 基线立即写(2ms),LLM 重排放后台线程——看门狗永不被阻塞,
@@ -299,9 +348,9 @@ def _ime_bridge_worker():
                     _write_bridge_resp(req, "base", ms1, baseline)
                     last_key = key
 
-                    def _finalize(req=req, baseline=baseline, ms1=ms1):
+                    def _finalize(req=req, baseline=baseline, ms1=ms1, win=win):
                         try:
-                            final, ms2, ctx_used = _ime_stage_rerank(baseline)
+                            final, ms2, ctx_used = _ime_stage_rerank(baseline, win)
                             ms = round(ms1 + ms2, 1)
                             _write_bridge_resp(req, "final", ms, final, ctx_used[-30:])
                             IME["last_ms"] = ms

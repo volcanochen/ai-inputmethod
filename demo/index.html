@@ -223,7 +223,7 @@ loadExamples();
 async function m3refreshCtx(){
   const c=await api('/api/ime/context');
   $('m3ctx').textContent=c.ctx||'(空)';
-  $('m3ctx').title='版本 '+c.ver+(c.override?' · 外部注入生效':'');
+  $('m3ctx').title='窗口: '+c.win_key+' · 版本 '+c.ver+(c.override?' · 外部注入生效':'')+' · 已跟踪窗口 '+c.windows+' 个';
 }
 let m3top=[];
 async function m3run(){
