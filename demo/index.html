@@ -112,6 +112,31 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
       <div id="final"></div>
     </div>
   </div>
+
+  <!-- M3:输入法壳通道 -->
+  <div class="panel" style="margin-top:20px">
+    <h3>③ M3 · 输入法壳通道(Rime/Weasel 实际调用链)</h3>
+    <div class="note" style="margin-top:0">小狼毫(Weasel)内 <code style="font-family:var(--mono);color:var(--green)">lua_translator</code> 通过 HTTP 调用本页背后的同一引擎;每次上屏文本经 <code style="font-family:var(--mono);color:var(--green)">commit_notifier</code> 回流为前文滑窗。下方请求与 Lua 脚本完全同构(<code style="font-family:var(--mono)">GET /api/ime/translate?p=…</code>),即输入法真实看到的候选。</div>
+    <div class="compare" style="grid-template-columns:400px 1fr;margin-top:12px">
+      <div>
+        <label>拼音输入(模拟键盘按键)</label>
+        <input type="text" id="m3py" value="zhizhegupiaolianxusantianchixushengzhi" spellcheck="false" style="font-family:var(--mono)">
+        <label>外部前文注入(可选——模拟"光标前已有内容",M3.5 将由 UIA 自动读取)</label>
+        <textarea id="m3ov" rows="2" placeholder="留空则使用引擎侧前文滑窗(上屏回流)"></textarea>
+        <div class="opts">
+          <button id="m3run">经 IME 通道查候选 ▶</button>
+          <button class="ghost" id="m3commit">上屏首选 → 回流前文</button>
+          <span class="spin" id="m3spin">⟳ …</span>
+        </div>
+        <label>引擎侧前文滑窗(上屏回流累积,末 200 字)</label>
+        <div class="out" id="m3ctx" style="background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:13px;min-height:38px">(空)</div>
+      </div>
+      <div>
+        <label>输入法候选窗(与打字时实际显示一致)</label>
+        <div class="out" id="m3cands" style="padding:10px 14px">(点左侧按钮查询)</div>
+      </div>
+    </div>
+  </div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -193,6 +218,41 @@ $('ex').addEventListener('click',e=>{
 $('run').addEventListener('click',run);
 $('py').addEventListener('keydown',e=>{if(e.key==='Enter')run()});
 loadExamples();
+
+// ---- M3:输入法壳通道 ----
+async function m3refreshCtx(){
+  const c=await api('/api/ime/context');
+  $('m3ctx').textContent=c.ctx||'(空)';
+  $('m3ctx').title='版本 '+c.ver+(c.override?' · 外部注入生效':'');
+}
+let m3top=[];
+async function m3run(){
+  const p=$('m3py').value.trim();
+  if(!p)return;
+  $('m3spin').classList.add('on');
+  try{
+    await api('/api/ime/override',{override:$('m3ov').value.trim()});
+    const r=await fetch('/api/ime/translate?p='+encodeURIComponent(p));
+    const txt=await r.text();
+    let ms='';
+    m3top=txt.split(/\r?\n/).filter(l=>l&&!l.startsWith('MS\t')).map(l=>{
+      const i=l.indexOf('\t');return i<0?l:l.slice(0,i);
+    });
+    const m=txt.match(/MS\t(\S+)/);if(m)ms=m[1];
+    $('m3cands').innerHTML=m3top.map((c,i)=>'<div class="cand-line'+(i===0?' best':'')+'"><span class="rk">'+(i+1)+'</span><span class="cand">'+esc(c)+'</span>'+(i===0?'<span class="sc">⚡'+ms+'ms</span>':'')+'</div>').join('');
+  }catch(e){$('m3cands').textContent='请求失败:'+e.message}
+  $('m3spin').classList.remove('on');
+}
+async function m3commit(){
+  if(!m3top.length)return;
+  await api('/api/ime/override',{override:$('m3ov').value.trim()});
+  await fetch('/api/ime/commit?t='+encodeURIComponent(m3top[0]));
+  await m3refreshCtx();
+}
+$('m3run').addEventListener('click',m3run);
+$('m3py').addEventListener('keydown',e=>{if(e.key==='Enter')m3run()});
+$('m3commit').addEventListener('click',m3commit);
+m3refreshCtx();
 </script>
 </body>
 </html>

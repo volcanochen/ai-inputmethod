@@ -1,0 +1,51 @@
+# 上下文感知拼音输入法 schema(M3)
+# 依赖:引擎服务常驻 http://127.0.0.1:8765(demo/server.py)
+# 部署:本文件与 lua/ 目录复制到 Rime 用户文件夹(%APPDATA%\Rime)后重新部署
+schema:
+  schema_id: ai_pinyin
+  name: AI 拼音
+  version: "1.0"
+  author: volcanochen
+  description: 上下文感知拼音输入法 - 词格解码 + 本地 LLM 上下文重排
+  dependencies:
+    - default
+
+engine:
+  processors:
+    - ascii_composer          # 中英文切换(Caps/Shift)
+    - recognizer              # 配合 patterns 识别特殊串
+    - key_binder
+    - speller
+    - punctuator
+    - selector
+    - navigator
+    - express_editor
+  segmentors:
+    - ascii_segmentor
+    - matcher
+    - abc_segmentor           # 全部字母归入一个 segment,整句交给 translator
+    - punct_segmentor
+    - fallback_segmentor
+  translators:
+    - punct_translator
+    - lua_translator@*ai_translator   # M3 核心:HTTP 调用本地引擎服务
+
+speller:
+  alphabet: zyxwvutsrqponmlkjihgfedcba
+  delimiter: "'"
+  max_code_length: 40
+
+menu:
+  page_size: 5
+
+punctuator:
+  import_preset: default
+
+key_binder:
+  import_preset: default
+
+recognizer:
+  import_preset: default
+  patterns:
+    email: "^[A-Za-z][-_.0-9A-Za-z]*@.*$"
+    url: "^(https?://)?[A-Za-z]+\\.[A-Za-z].*$"

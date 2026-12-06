@@ -14,7 +14,7 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 from pypinyin import lazy_pinyin
 import uvicorn
@@ -141,6 +141,66 @@ def candidates(req: Req):
 @app.get("/")
 def index():
     return FileResponse(os.path.join(DEMO_DIR, "index.html"))
+
+
+# ---------------- M3: IME 通道(Rime/lua_translator 经 HTTP 调用) ----------------
+# 前文滑窗 = 经本输入法上屏的文本持续回流(commit);override 供外部注入(如 demo 演示
+# 外部应用文本场景;UIA 自动读取留作 M3.5)
+IME = {"ctx": "", "ver": 0, "override": None, "last_ms": 0.0, "last_ctx": ""}
+IME_CTX_MAX = 200  # 前文滑窗字符数(与 LLMReranker 96 token 窗口对应,留余量)
+
+
+@app.get("/api/ime/translate")
+def ime_translate(p: str, ctx: str = None):
+    """Lua Translator 通道:返回纯文本行 "候选\t注释",末行 MS\t<总耗时>"""
+    pinyin = p.replace(" ", "").replace("'", "").lower()
+    context = (ctx if ctx is not None else IME["override"]) or IME["ctx"]
+    IME["last_ctx"] = context
+    if not pinyin:
+        return PlainTextResponse("MS\t0")
+    t0 = time.perf_counter()
+    syls = segment_pinyin(pinyin)
+    if not syls:
+        return PlainTextResponse("MS\t0")
+    baseline = DEC.decode(syls, topk=10)
+    if baseline and context:
+        scores = RR.score_batch(context, baseline)
+        baseline = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
+    ms = round((time.perf_counter() - t0) * 1000, 1)
+    IME["last_ms"] = ms
+    lines = []
+    for i, c in enumerate(baseline):
+        note = "AI" if i == 0 else f"第{i + 1}"
+        lines.append(f"{c}\t{note}")
+    lines.append(f"MS\t{ms}")
+    return PlainTextResponse("\n".join(lines))
+
+
+@app.get("/api/ime/commit")
+def ime_commit(t: str):
+    """上屏回流:Lua commit_notifier 上报,追加到前文滑窗"""
+    if t:
+        IME["ctx"] = (IME["ctx"] + t)[-IME_CTX_MAX:]
+        IME["ver"] += 1
+    return PlainTextResponse(f"ok ver={IME['ver']}")
+
+
+@app.get("/api/ime/context")
+def ime_context():
+    """前文滑窗状态(demo 展示)"""
+    return {"ctx": IME["ctx"], "ver": IME["ver"], "override": IME["override"],
+            "last_ms": IME["last_ms"], "last_ctx": IME["last_ctx"]}
+
+
+class OverrideReq(BaseModel):
+    override: str = ""
+
+
+@app.post("/api/ime/override")
+def ime_override(req: OverrideReq):
+    """注入外部前文(模拟"光标前已有内容",M3.5 UIA 将自动完成)"""
+    IME["override"] = req.override or None
+    return {"ok": True, "override": IME["override"]}
 
 
 if __name__ == "__main__":

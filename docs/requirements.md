@@ -22,7 +22,7 @@
 9. ✅ M1 离线验证:评测集 + 基线解码器 + LLM 上下文重排,量化收益(基线 top1 24.3% → 重排 32.1%)。
 10. ✅ M2 解码器升级:句内 bigram、解码 top-10 召回 32% → 60%+(实际达成 68.6%),重排延迟压缩(实测 43.6ms)。
 11. ✅ M2.5 延迟优化:前缀 KV 复用 + CUDA Graph + 可选 int8 量化,重排 50.6→14.6ms(3.5×),精度零损失(top1/top5 完全持平),显存 0.93→0.75GB(int8)。
-12. 📋 M3 接入输入法壳:首选 Rime/Weasel 自定义 Translator,备选自研 TSF。
+12. ✅ M3 接入输入法壳:已完成 Rime/Weasel 路线——安装小狼毫 0.17.4,`rime/ai_pinyin.schema.yaml` + `rime/lua/ai_translator.lua`(lua_translator 经 io.popen curl 调用引擎服务),引擎新增 IME 通道(/api/ime/translate 候选查询、/api/ime/commit 上屏回流前文滑窗);实机部署部署无错误,IME 通道实测同一拼音串在回流前文下首选由"省直"→"升值"(解码+重排 28~41ms,首查含 CUDA Graph 建桶 450ms)。备选自研 TSF 未启用。已知边界:Rime 会话读不到外部应用文本,前文=经本输入法上屏的滑窗,demo 提供外部前文注入模拟,UIA 自动读取留作 M3.5。
 13. 📋 M4 产品化:用户词库实时回流、增量微调、安装签名分发。
 
 ## 四、本次新增需求(2026-12-06)

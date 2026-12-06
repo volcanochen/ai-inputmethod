@@ -10,6 +10,7 @@
 | [demo/](demo/) | **独立演示网站**(任何引擎改动都必须在此 demo 中演示出来) |
 | [ime-prototype/](ime-prototype/) | 引擎核心:评测集、词库/词对构建、beam 解码器、LLM 重排、全量评测(详见其 [README](ime-prototype/README.md)) |
 | [ime-m1-report/](ime-m1-report/) | M1 阶段汇报幻灯片(HTML) |
+| [rime/](rime/) | **M3 输入法壳**:小狼毫(Weasel)schema + Lua Translator,经 HTTP 对接引擎服务 |
 | [docs/requirements.md](docs/requirements.md) | 需求文档(逐条记录) |
 
 ## 一分钟了解
@@ -25,6 +26,34 @@
 # 环境与数据构建见 ime-prototype/README.md
 ime-prototype\.venv\Scripts\python.exe demo\server.py   # → http://127.0.0.1:8765
 ```
+
+## M3:接入真实输入法壳(Rime/Weasel)
+
+引擎以本地服务常驻(`127.0.0.1:8765`),小狼毫输入法内的 Lua Translator 通过 HTTP 调用同一引擎:
+
+```
+┌─ 小狼毫 (Weasel) ────────────────┐      ┌─ 引擎服务 (127.0.0.1:8765) ──┐
+│ ai_pinyin.schema.yaml            │      │ /api/ime/translate  查候选    │
+│ └─ lua_translator@*ai_translator │ ──→  │   音节切分→词格解码→LLM 重排  │
+│     io.popen(curl) HTTP 调用     │ ←──  │ /api/ime/commit     上屏回流  │
+│         ↑ commit_notifier 上报   │      │   维护跨应用前文滑窗(末200字) │
+└──────────────────────────────────┘      └──────────────────────────────┘
+```
+
+安装与部署(本机已验证):
+
+```powershell
+# 1. 安装小狼毫(官方安装包)后,把 rime/ 目录内容复制到 Rime 用户文件夹
+Copy-Item rime\ai_pinyin.schema.yaml "$env:APPDATA\Rime\"
+Copy-Item rime\lua\ai_translator.lua   "$env:APPDATA\Rime\lua\"
+# 2. default.custom.yaml 的 schema_list 中加入 {schema: ai_pinyin}(已在仓库外完成)
+# 3. 重新部署
+& "C:\Program Files\Rime\weasel-0.17.4\WeaselDeployer.exe" /deploy
+```
+
+使用:切换到「小狼毫」输入法,`Ctrl+\`` 打开方案选单选「**AI 拼音**」。打字时每一键经 Lua → HTTP → 词格解码 → LLM 重排返回候选,首选带 ⚡耗时标注;每次上屏自动回流为下一次输入的前文。
+
+已知边界:Rime 会话无法读取其它应用的编辑区文本,M3 的前文 = **经本输入法上屏的文本滑窗**(持续回流);demo 中提供「外部前文注入」模拟"光标前已有内容"的场景,自动读取外部应用文本(UIA)留作 M3.5。候选查询链路含 curl 进程启动开销(~40ms),服务端实测解码+重排 28~41ms,后续可换常驻管道消除进程开销。
 
 ## 主要结果(n=140,RTX 3080 Ti)
 
