@@ -116,19 +116,19 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
   <!-- M3:输入法壳通道 -->
   <div class="panel" style="margin-top:20px">
     <h3>③ M3 · 输入法壳通道(Rime/Weasel 实际调用链)</h3>
-    <div class="note" style="margin-top:0">小狼毫(Weasel)内 <code style="font-family:var(--mono);color:var(--green)">lua_translator</code> 通过 HTTP 调用本页背后的同一引擎;每次上屏文本经 <code style="font-family:var(--mono);color:var(--green)">commit_notifier</code> 回流为前文滑窗。下方请求与 Lua 脚本完全同构(<code style="font-family:var(--mono)">GET /api/ime/translate?p=…</code>),即输入法真实看到的候选。</div>
+    <div class="note" style="margin-top:0">小狼毫(Weasel)内 <code style="font-family:var(--mono);color:var(--green)">lua_translator</code> 通过本地文件桥调用本页背后的同一引擎;预测上下文 = <b>焦点控件中光标前已有的内容</b>(UIA 实时读取,按控件隔离;不使用上屏回流,避免错误输入污染)。第一页 5 个候选由 AI 排序,翻页内容为词频序。</div>
     <div class="compare" style="grid-template-columns:400px 1fr;margin-top:12px">
       <div>
         <label>拼音输入(模拟键盘按键)</label>
         <input type="text" id="m3py" value="zhizhegupiaolianxusantianchixushengzhi" spellcheck="false" style="font-family:var(--mono)">
-        <label>外部前文注入(可选——模拟"光标前已有内容",M3.5 将由 UIA 自动读取)</label>
-        <textarea id="m3ov" rows="2" placeholder="留空则使用引擎侧前文滑窗(上屏回流)"></textarea>
+        <label>外部前文注入(可选——覆盖控件上下文,模拟任意场景)</label>
+        <textarea id="m3ov" rows="2" placeholder="留空则使用焦点控件上下文(UIA 读取)"></textarea>
         <div class="opts">
           <button id="m3run">经 IME 通道查候选 ▶</button>
-          <button class="ghost" id="m3commit">上屏首选 → 回流前文</button>
+          <button class="ghost" id="m3commit">上屏首选(演示回流上报)</button>
           <span class="spin" id="m3spin">⟳ …</span>
         </div>
-        <label>引擎侧前文滑窗(上屏回流累积,末 200 字)</label>
+        <label>当前焦点控件上下文(UIA 读取,光标前末 200 字)</label>
         <div class="out" id="m3ctx" style="background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:13px;min-height:38px">(空)</div>
       </div>
       <div>

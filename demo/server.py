@@ -157,69 +157,126 @@ def index():
     return FileResponse(os.path.join(DEMO_DIR, "index.html"))
 
 
-# ---------------- M3: IME 通道(Rime/lua_translator 经 HTTP 调用) ----------------
-# 前文滑窗 = 经本输入法上屏的文本持续回流(commit);override 供外部注入(如 demo 演示
-# 外部应用文本场景;UIA 自动读取留作 M3.5)
+# ---------------- M3: IME 通道(Rime/lua_translator 经文件桥调用) ----------------
+# 上下文来源(用户反馈修正):不使用上屏回流(可能含错误输入),改为读取焦点
+# 控件中"光标前已有的内容"——UIA TextPattern,按控件(hwnd)隔离缓存。
 IME = {"ver": 0, "override": None, "last_ms": 0.0, "last_ctx": "", "win_key": ""}
-IME_CTXS = {}  # 前文滑窗按前台窗口分桶:进程名|窗口标题 -> 末 N 字(用户反馈:不同输入框上下文必须隔离)
-IME_CTX_MAX = 200  # 每窗口前文滑窗字符数
-IME_WIN_MAX = 32  # 最多跟踪的窗口数(LRU 淘汰)
+_ENGINE_LOCK = threading.Lock()  # CUDA Graph 分桶缓存非线程安全,HTTP 与文件桥共用
+CTX_TAIL = 200  # 控件上下文取光标前文本的末 N 字
+CUR_CTRL = {"key": "", "label": "", "text": "", "ts": 0.0}  # 当前焦点控件缓存
+CTX_VER = 0  # 控件上下文变化计数(进请求键,保证重排不取旧上下文)
+_last_req_ts = 0.0
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                        wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                                        ctypes.POINTER(wintypes.DWORD)]
 
 
-def get_focus_key() -> str:
-    """当前前台窗口标识 "进程名|窗口标题"(打字时前台窗口即输入目标)"""
+def _wm_gettext(hwnd) -> str:
+    """WM_GETTEXT 读控件全文(无 TextPattern 的控件回落方案,超时防挂)"""
+    if not hwnd:
+        return ""
     try:
-        hwnd = _user32.GetForegroundWindow()
-        if not hwnd:
-            return "default"
-        n = _user32.GetWindowTextLengthW(hwnd)
-        buf = ctypes.create_unicode_buffer(n + 1)
-        _user32.GetWindowTextW(hwnd, buf, n + 1)
-        title = buf.value[:60]
-        pid = wintypes.DWORD()
-        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        name = ""
-        h = _kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if h:
-            b = ctypes.create_unicode_buffer(260)
-            size = wintypes.DWORD(260)
-            if _kernel32.QueryFullProcessImageNameW(h, 0, b, ctypes.byref(size)):
-                name = os.path.basename(b.value)
-            _kernel32.CloseHandle(h)
-        return f"{name}|{title}" or "default"
+        buf = ctypes.create_unicode_buffer(4096)
+        res = wintypes.DWORD()
+        _user32.SendMessageTimeoutW(hwnd, 0x000E, 0, 0, 0x0002, 200, ctypes.byref(res))  # GETTEXTLENGTH
+        n = min(res.value or 0, 4095)
+        if not n:
+            return ""
+        _user32.SendMessageTimeoutW(hwnd, 0x000D, n + 1, ctypes.addressof(buf),
+                                    0x0002, 200, ctypes.byref(res))
+        return buf.value[:n]
     except Exception:
-        return "default"
+        return ""
 
 
-def _ctx_get(key: str) -> str:
-    return IME_CTXS.get(key, "")
+def _arr_items(arr):
+    """UIA 数组指针(IUIAutomationTextRangeArray 等)统一取元素列表"""
+    try:
+        n = arr.GetLength()
+        return [arr.GetElement(i) for i in range(n)]
+    except Exception:
+        try:
+            return list(arr)
+        except Exception:
+            return []
 
 
-_ENGINE_LOCK = threading.Lock()  # CUDA Graph 分桶缓存非线程安全,HTTP 与文件桥共用
-
-
-def _ctx_append(key: str, text: str):
-    IME_CTXS[key] = (_ctx_get(key) + text)[-IME_CTX_MAX:]
-    if len(IME_CTXS) > IME_WIN_MAX:
-        IME_CTXS.pop(next(iter(IME_CTXS)))
+def _uia_worker():
+    """焦点控件上下文读取线程(UIA TextPattern 取光标前文本,回落 WM_GETTEXT)。
+    独立线程:UIA 跨进程调用可能较慢/挂起,不能阻塞看门狗主链路。"""
+    global CTX_VER
+    try:
+        import comtypes
+        import comtypes.client as cc
+        comtypes.CoInitialize()
+        mod = cc.GetModule(r"C:\Windows\System32\UIAutomationCore.dll")
+        uia = cc.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                              interface=mod.IUIAutomation)
+    except Exception as e:
+        print("[uia] 初始化失败,控件上下文不可用:", e)
+        return
+    last_key, last_text = "", ""
+    while True:
+        try:
+            el = uia.GetFocusedElement()
+            if el:
+                try:
+                    hwnd = el.CurrentNativeWindowHandle or 0
+                except Exception:
+                    hwnd = 0
+                try:
+                    cls = el.CurrentClassName or ""
+                except Exception:
+                    cls = ""
+                key = f"h{hwnd}:{cls[:24]}"
+                if not hwnd:
+                    try:
+                        rid = _arr_items(el.GetRuntimeId())
+                        key = "rt" + "-".join(str(x) for x in rid[:4]) + f":{cls[:24]}"
+                    except Exception:
+                        key = f"n{cls[:24]}"
+                text = ""
+                try:
+                    tp = el.GetCurrentPattern(10014).QueryInterface(
+                        mod.IUIAutomationTextPattern)  # UIA_TextPatternId=10014
+                    sel = _arr_items(tp.GetSelection())
+                    if sel:
+                        # 有光标/选区(正在输入位置):取光标前文本
+                        r = sel[0].Clone()
+                        r.MoveEndpointByUnit(0, 0, -CTX_TAIL)  # start 回退 200 字符
+                        text = r.GetText(-1) or ""
+                    # 无选区 = 焦点不在文本输入位置(如浏览网页),上下文留空,
+                    # 退化为纯词频候选——不可把整个文档/网页当上下文
+                except Exception:
+                    text = ""
+                if not text:
+                    text = _wm_gettext(hwnd)
+                text = (text or "")[-CTX_TAIL:]
+                if key != last_key or text != last_text:
+                    CUR_CTRL.update(key=key, label=(cls[:40] or "焦点控件"), text=text, ts=time.time())
+                    last_key, last_text = key, text
+                    CTX_VER += 1
+        except Exception:
+            pass
+        # 活跃期(2s 内有请求)快轮询,空闲慢轮询
+        time.sleep(0.04 if time.time() - _last_req_ts < 2 else 0.4)
 
 
 def _ime_stage_decode(pinyin_raw: str):
     """阶段1:音节切分 + 词格解码(约 2ms,必有结果,含简拼段)。
-    含简拼段时补充声母索引高频词(beam 的 unigram 偏置会漏掉低频正确词),
-    池子扩到 ~34 交给 LLM 上下文判别。"""
+    topk=20 支持翻页(每页 5 个 × 4 页,第一页 AI 排序);简拼段补充声母索引词。"""
     pinyin = pinyin_raw.replace(" ", "").replace("'", "").lower()
     t0 = time.perf_counter()
     syls = segment_pinyin(pinyin)
     if not syls:
         return [], 0.0
-    baseline = DEC.decode(syls, topk=10)
+    baseline = DEC.decode(syls, topk=20)
     if any(len(s) == 1 for s in syls) and len(syls) <= 4:
         seen = set(baseline)
-        for w in DEC.initial_words(syls, 32):
+        for w in DEC.initial_words(syls, 24):
             if w not in seen:
                 baseline.append(w)
                 seen.add(w)
@@ -227,26 +284,27 @@ def _ime_stage_decode(pinyin_raw: str):
     return baseline, ms
 
 
-def _ime_stage_rerank(baseline, win_key: str = None):
-    """阶段2:LLM 上下文重排(约 15~40ms,新桶首查 300ms+;无前文时跳过)。
-    前文 = 当前前台窗口的独立滑窗(或外部注入);返回 (结果, 耗时, 实际使用的前文)"""
-    if win_key is None:
-        win_key = get_focus_key()
-    IME["win_key"] = win_key
-    context = IME["override"] or _ctx_get(win_key)
+def _ime_stage_rerank(baseline, ctrl_text: str = ""):
+    """阶段2:LLM 上下文重排。上下文 = 外部注入 或 焦点控件光标前文本(用户反馈:
+    不使用上屏回流,避免错误输入污染)。排序策略:第一页(5 个)AI 排序是关键,
+    翻页内容用基线(词频)顺序,不做 AI 计算。"""
+    context = IME["override"] or ctrl_text
     IME["last_ctx"] = context
     t0 = time.perf_counter()
     final = list(baseline)
     if baseline and context:
         with _ENGINE_LOCK:
             scores = RR.score_batch(context, baseline)
-        final = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
+        ranked = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
+        ai = ranked[:5]
+        final = (ai + [c for c in baseline if c not in ai])[:20]
     ms = round((time.perf_counter() - t0) * 1000, 1)
     return final, ms, context
 
 
-def _ime_lines(cands):
-    return [(c, "AI" if i == 0 else f"第{i + 1}") for i, c in enumerate(cands)]
+def _ime_lines(cands, ai_n: int = 5):
+    """候选注释:前 ai_n 个标 AI(第一页),其余为词频序(翻页内容)"""
+    return [(c, ("AI·" if i < ai_n else "频·") + str(i + 1)) for i, c in enumerate(cands)]
 
 
 def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = ""):
@@ -267,7 +325,7 @@ def ime_translate(p: str):
     if not p.strip():
         return PlainTextResponse("MS\t0")
     baseline, ms1 = _ime_stage_decode(p)
-    final, ms2, ctx_used = _ime_stage_rerank(baseline)
+    final, ms2, ctx_used = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
     out = [f"{t}\t{n}" for t, n in _ime_lines(final)]
@@ -279,19 +337,19 @@ def ime_translate(p: str):
 
 @app.get("/api/ime/commit")
 def ime_commit(t: str):
-    """上屏回流(兼容 Lua 旧 HTTP 通道):追加到当前前台窗口的前文滑窗"""
+    """上屏回流上报(兼容 Lua 旧 HTTP 通道)。上屏文本已自然出现在焦点控件中,
+    由 UIA 线程随控件内容更新纳入上下文;此处仅使请求键失效。"""
     if t:
-        _ctx_append(get_focus_key(), t)
         IME["ver"] += 1
     return PlainTextResponse(f"ok ver={IME['ver']}")
 
 
 @app.get("/api/ime/context")
 def ime_context():
-    """前文滑窗状态(demo 展示):当前前台窗口及其独立前文"""
-    wk = get_focus_key()
-    return {"ctx": _ctx_get(wk), "win_key": wk, "ver": IME["ver"], "override": IME["override"],
-            "last_ms": IME["last_ms"], "last_ctx": IME["last_ctx"], "windows": len(IME_CTXS)}
+    """当前焦点控件上下文(demo 展示)"""
+    return {"ctx": CUR_CTRL.get("text", ""), "win_key": CUR_CTRL.get("label") or CUR_CTRL.get("key", ""),
+            "ver": IME["ver"], "override": IME["override"],
+            "last_ms": IME["last_ms"], "last_ctx": IME["last_ctx"]}
 
 
 class OverrideReq(BaseModel):
@@ -322,35 +380,36 @@ for _f in (REQ_F, RESP_F, COMMIT_F):
 def _ime_bridge_worker():
     last_key = None
     commit_off = 0
+    global _last_req_ts
     while True:
         try:
-            # 上屏回流(增量读):归入上屏发生时前台窗口的独立滑窗
+            # 上屏回流(增量读):文本已自然出现在焦点控件中,由 UIA 线程纳入上下文;
+            # 此处仅使请求键失效(旧的重排结果不再复用)
             if os.path.exists(COMMIT_F):
                 with open(COMMIT_F, "r", encoding="utf-8", errors="ignore") as f:
                     f.seek(commit_off)
                     data = f.read()
                     commit_off = f.tell()
-                for chunk in data.splitlines():
-                    if chunk:
-                        _ctx_append(get_focus_key(), chunk)
-                        IME["ver"] += 1
-            # 候选计算(请求或前文/窗口变化才算,只算最新);两阶段:基线先写,
+                if data.strip():
+                    IME["ver"] += 1
+            # 候选计算(请求/控件上下文/注入变化才算,只算最新);两阶段:基线先写,
             # LLM 完成后替换——单字/新桶首查时 Lua 也能立即拿到基线候选
             if os.path.exists(REQ_F):
                 with open(REQ_F, "r", encoding="utf-8", errors="ignore") as f:
                     req = f.read().strip()
-                win = get_focus_key()
-                key = f"{req}|{IME['ver']}|{IME['override'] or ''}|{win}"
+                key = f"{req}|{IME['ver']}|{CTX_VER}|{IME['override'] or ''}"
                 if req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
+                    ctrl_text = CUR_CTRL.get("text", "")
+                    _last_req_ts = time.time()
                     # 基线立即写(2ms),LLM 重排放后台线程——看门狗永不被阻塞,
                     # 新按键的基线总能在 Lua 窗口内到达(修复候选窗偶发消失)
                     _write_bridge_resp(req, "base", ms1, baseline)
                     last_key = key
 
-                    def _finalize(req=req, baseline=baseline, ms1=ms1, win=win):
+                    def _finalize(req=req, baseline=baseline, ms1=ms1, ctrl_text=ctrl_text):
                         try:
-                            final, ms2, ctx_used = _ime_stage_rerank(baseline, win)
+                            final, ms2, ctx_used = _ime_stage_rerank(baseline, ctrl_text)
                             ms = round(ms1 + ms2, 1)
                             _write_bridge_resp(req, "final", ms, final, ctx_used[-30:])
                             IME["last_ms"] = ms
@@ -364,5 +423,6 @@ def _ime_bridge_worker():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=_uia_worker, daemon=True).start()
     threading.Thread(target=_ime_bridge_worker, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
