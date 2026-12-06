@@ -8,6 +8,7 @@
 import asyncio
 import ctypes
 import os
+import re
 import sys
 import threading
 import time
@@ -219,11 +220,31 @@ def _get_ocr_engine():
     return _OCR_STATE["engine"]
 
 
-def _gdi_capture(x: int, y: int, w: int, h: int) -> bytes:
-    """GDI BitBlt 截屏区域 → BGRA 像素字节"""
-    import ctypes as _c
-    hdc = _user32.GetDC(None)
+def _ocr_window_top(hwnd) -> str:
+    """OCR 目标窗口自身内容:PrintWindow 渲染(只取当前进程窗口,不被遮挡的
+    其他窗口污染),裁客户区顶部 800x300(候选窗通常在光标下方,少遮挡)"""
+    eng = _get_ocr_engine()
+    if eng is None or not hwnd:
+        return ""
     try:
+        import ctypes as _c
+        hwnd = _user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT 顶层窗口
+        wr = wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, _c.byref(wr)):
+            return ""
+        w, h = wr.right - wr.left, wr.bottom - wr.top
+        if w < 80 or h < 60 or w > 4000 or h > 4000:
+            return ""
+        # 客户区相对窗口原点的偏移
+        cpt = wintypes.POINT(0, 0)
+        _user32.ClientToScreen(hwnd, _c.byref(cpt))
+        ox, oy = max(0, cpt.x - wr.left), max(0, cpt.y - wr.top)
+        cw = min(w - ox, 800)
+        ch = min(h - oy, 300)
+        if cw < 50 or ch < 30:
+            return ""
+        # PrintWindow 渲染整窗口为 BGRA
+        hdc = _user32.GetDC(None)
         mem = _gdi32.CreateCompatibleDC(hdc)
         class BMIH(_c.Structure):
             _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
@@ -240,38 +261,20 @@ def _gdi_capture(x: int, y: int, w: int, h: int) -> bytes:
         pv = _c.c_void_p()
         hbm = _gdi32.CreateDIBSection(hdc, _c.byref(bmi), 0, _c.byref(pv), None, 0)
         old = _gdi32.SelectObject(mem, hbm)
-        _gdi32.BitBlt(mem, 0, 0, w, h, hdc, x, y, 0x00CC0020)  # SRCCOPY
+        _user32.PrintWindow(hwnd, mem, 2)  # PW_RENDERFULLCONTENT(支持 Chromium/DWM)
         data = _c.string_at(pv, w * h * 4)
         _gdi32.SelectObject(mem, old)
         _gdi32.DeleteObject(hbm)
         _gdi32.DeleteDC(mem)
-        return data
-    finally:
         _user32.ReleaseDC(None, hdc)
-
-
-def _ocr_window_top(hwnd) -> str:
-    """OCR 焦点窗口客户区顶部 800x300(标题区已排除;候选窗通常在光标下方,少遮挡)"""
-    eng = _get_ocr_engine()
-    if eng is None or not hwnd:
-        return ""
-    try:
-        import ctypes as _c
-        rc = wintypes.RECT()
-        if not _user32.GetClientRect(hwnd, _c.byref(rc)):
-            return ""
-        pt = wintypes.POINT(0, 0)
-        _user32.ClientToScreen(hwnd, _c.byref(pt))
-        w = min(rc.right, 800)
-        h = min(rc.bottom, 300)
-        if w < 50 or h < 30:
-            return ""
-        bgra = _gdi_capture(pt.x, pt.y, w, h)
+        # 裁客户区顶部区域
+        crop = b"".join(data[(oy + y) * w * 4 + ox * 4:(oy + y) * w * 4 + ox * 4 + cw * 4]
+                        for y in range(ch))
         from winrt.windows.security.cryptography import CryptographicBuffer
         from winrt.windows.graphics.imaging import (SoftwareBitmap,
                                                     BitmapPixelFormat)
-        buf = CryptographicBuffer.create_from_byte_array(bgra)
-        sb = SoftwareBitmap(BitmapPixelFormat.BGRA8, w, h)
+        buf = CryptographicBuffer.create_from_byte_array(crop)
+        sb = SoftwareBitmap(BitmapPixelFormat.BGRA8, cw, ch)
         sb.copy_from_buffer(buf)
         op = eng.recognize_async(sb)
         res = _OCR_STATE["loop"].run_until_complete(op)
@@ -461,7 +464,21 @@ def _ime_stage_decode(pinyin_raw: str):
     syls = segment_pinyin(pinyin)
     if not syls:
         return [], 0.0
-    beam = DEC.decode(syls, topk=20)
+    # u/v 混用(用户反馈):词库 ü 记作 v(lv/nv),但用户 lv/lu、nv/nu 随手打——
+    # 生成互补变体合并候选(nu→nv 出女、nv→nu 出努),交给词频/上下文判别
+    variants = [pinyin]
+    if "v" in pinyin:
+        variants.append(pinyin.replace("v", "u"))
+    variants.append(re.sub(r"([nl])u", lambda m: m.group(1) + "v", pinyin))
+    merged, mseen = [], set()
+    for pv in variants:
+        if not pv:
+            continue
+        for w in DEC.decode(segment_pinyin(pv), topk=20 if pv == pinyin else 10):
+            if w not in mseen:
+                merged.append(w)
+                mseen.add(w)
+    beam = merged
     seen = set(beam)
     pref = []  # 简拼变体词:输入含声母缩写 = 意图明确,前插进重排池(否则池 [:10] 取不到)
     # zh/ch/sh 双重歧义:贪心切分把 "sh" 当 she/shen 的声母;但 "sh" 也是
