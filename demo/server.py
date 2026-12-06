@@ -204,8 +204,53 @@ def _arr_items(arr):
             return []
 
 
+def _read_text_uia(uia, mod, el, dbg: dict):
+    """读焦点控件光标前文本:沿祖先链(≤5 层)找 TextPattern(Chromium/Electron 把
+    TextPattern 暴露在文档节点而非叶子输入框),再 ValuePattern 兜底(单行输入框)。"""
+    try:
+        walker = uia.ControlViewWalker
+    except Exception:
+        walker = None
+    node, depth = el, 0
+    while node is not None and depth < 6:
+        try:
+            tp = node.GetCurrentPattern(10014).QueryInterface(
+                mod.IUIAutomationTextPattern)  # UIA_TextPatternId=10014
+            sel = _arr_items(tp.GetSelection())
+            if sel:
+                # 有光标/选区(正在输入位置):取光标前文本
+                r = sel[0].Clone()
+                r.MoveEndpointByUnit(0, 0, -CTX_TAIL)  # start 回退 200 字符
+                t = r.GetText(-1) or ""
+                if t:
+                    dbg["how"] = f"TextPattern@{depth}"
+                    return t
+                # 无选区 = 焦点不在文本输入位置(如浏览网页),不可把整个文档当上下文
+        except Exception:
+            pass
+        try:
+            vp = node.GetCurrentPattern(10002).QueryInterface(
+                mod.IUIAutomationValuePattern)  # UIA_ValuePatternId=10002
+            t = vp.CurrentValue or ""
+            # Chromium 窗口包装节点的 Value 是页面 URL,不是输入内容
+            if t and "://" not in t[:40]:
+                dbg["how"] = f"ValuePattern@{depth}"
+                return t[-CTX_TAIL:]
+        except Exception:
+            pass
+        if walker is None or depth >= 5:
+            break
+        try:
+            node = walker.GetParentElement(node)
+        except Exception:
+            break
+        depth += 1
+    dbg["how"] = "none"
+    return ""
+
+
 def _uia_worker():
-    """焦点控件上下文读取线程(UIA TextPattern 取光标前文本,回落 WM_GETTEXT)。
+    """焦点控件上下文读取线程(UIA 祖先链+Value 兜底,再回落 WM_GETTEXT)。
     独立线程:UIA 跨进程调用可能较慢/挂起,不能阻塞看门狗主链路。"""
     global CTX_VER
     try:
@@ -223,6 +268,7 @@ def _uia_worker():
         try:
             el = uia.GetFocusedElement()
             if el:
+                dbg = {}
                 try:
                     hwnd = el.CurrentNativeWindowHandle or 0
                 except Exception:
@@ -231,6 +277,8 @@ def _uia_worker():
                     cls = el.CurrentClassName or ""
                 except Exception:
                     cls = ""
+                dbg["cls"] = cls[:40]
+                dbg["hwnd"] = hwnd
                 key = f"h{hwnd}:{cls[:24]}"
                 if not hwnd:
                     try:
@@ -240,21 +288,17 @@ def _uia_worker():
                         key = f"n{cls[:24]}"
                 text = ""
                 try:
-                    tp = el.GetCurrentPattern(10014).QueryInterface(
-                        mod.IUIAutomationTextPattern)  # UIA_TextPatternId=10014
-                    sel = _arr_items(tp.GetSelection())
-                    if sel:
-                        # 有光标/选区(正在输入位置):取光标前文本
-                        r = sel[0].Clone()
-                        r.MoveEndpointByUnit(0, 0, -CTX_TAIL)  # start 回退 200 字符
-                        text = r.GetText(-1) or ""
-                    # 无选区 = 焦点不在文本输入位置(如浏览网页),上下文留空,
-                    # 退化为纯词频候选——不可把整个文档/网页当上下文
+                    text = _read_text_uia(uia, mod, el, dbg)
                 except Exception:
                     text = ""
+                dbg["len"] = len(text)
                 if not text:
                     text = _wm_gettext(hwnd)
+                    if text:
+                        dbg["how"] = dbg.get("how", "") + "+WM_GETTEXT"
                 text = (text or "")[-CTX_TAIL:]
+                dbg["tail"] = text[:30]
+                CUR_CTRL["dbg"] = dbg
                 if key != last_key or text != last_text:
                     CUR_CTRL.update(key=key, label=(cls[:40] or "焦点控件"), text=text, ts=time.time())
                     last_key, last_text = key, text
@@ -356,6 +400,12 @@ def ime_context():
             "last_ms": IME["last_ms"], "last_ctx": IME["last_ctx"]}
 
 
+@app.get("/api/ime/debug")
+def ime_debug():
+    """UIA 读取诊断:当前焦点控件的 class/hwnd/命中的模式/文本长度"""
+    return CUR_CTRL
+
+
 class OverrideReq(BaseModel):
     override: str = ""
 
@@ -417,7 +467,8 @@ def _ime_bridge_worker():
                         try:
                             final, ms2, ctx_used = _ime_stage_rerank(baseline, ctrl_text)
                             ms = round(ms1 + ms2, 1)
-                            _write_bridge_resp(req, "final", ms, final, ctx_used[-30:])
+                            _write_bridge_resp(req, "final", ms, final, ctx_used[-30:],
+                                               ai_n=5 if ctx_used else 0)
                             IME["last_ms"] = ms
                         except Exception:
                             pass
