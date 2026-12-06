@@ -5,6 +5,7 @@
 启动:.venv\Scripts\python demo\server.py  →  http://127.0.0.1:8765
 项目约定:引擎/词库/模型的任何改动,都必须在此 demo 中可演示验证。
 """
+import asyncio
 import ctypes
 import os
 import sys
@@ -23,7 +24,7 @@ from pypinyin import lazy_pinyin
 import uvicorn
 
 from decoder import Decoder
-from rerank import LLMReranker
+from rerank import LLMReranker, GRAPH_MAX_CTX
 
 DEMO_DIR = os.path.dirname(__file__)
 PORT = 8765
@@ -166,6 +167,7 @@ CTX_TAIL = 200  # 控件上下文取光标前文本的末 N 字
 CUR_CTRL = {"key": "", "label": "", "text": "", "ts": 0.0}  # 当前焦点控件缓存
 CTX_VER = 0  # 控件上下文变化计数(进请求键,保证重排不取旧上下文)
 _last_req_ts = 0.0
+_latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -190,6 +192,108 @@ def _wm_gettext(hwnd) -> str:
         return buf.value[:n]
     except Exception:
         return ""
+
+
+# ---------------- OCR 兜底(用户反馈:读不到文本框可能是经常的事情) ----------------
+# UIA/WM_GETTEXT 都读不到时,截焦点窗口客户区顶部区域 → Windows.Media.Ocr
+# 识别(zh-Hans-CN 系统内置)作为上下文;按识别耗时定节流频率(活跃 0.8s/空闲 3s)。
+_OCR_STATE = {"engine": None, "tried": False, "loop": None, "last": 0.0}
+_gdi32 = ctypes.WinDLL("gdi32")
+
+
+def _get_ocr_engine():
+    if not _OCR_STATE["tried"]:
+        _OCR_STATE["tried"] = True
+        try:
+            from winrt.windows.media.ocr import OcrEngine
+            from winrt.windows.globalization import Language
+            eng = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
+            if eng is None:
+                eng = OcrEngine.try_create_from_user_profile_languages()
+            _OCR_STATE["engine"] = eng
+            _OCR_STATE["loop"] = asyncio.new_event_loop()
+            print("[ocr] 引擎就绪" if eng else "[ocr] 系统无可用识别语言包")
+        except Exception as e:
+            print("[ocr] 初始化失败:", e)
+    return _OCR_STATE["engine"]
+
+
+def _gdi_capture(x: int, y: int, w: int, h: int) -> bytes:
+    """GDI BitBlt 截屏区域 → BGRA 像素字节"""
+    import ctypes as _c
+    hdc = _user32.GetDC(None)
+    try:
+        mem = _gdi32.CreateCompatibleDC(hdc)
+        class BMIH(_c.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                        ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                        ("biClrImportant", wintypes.DWORD)]
+        bmi = BMIH()
+        bmi.biSize = _c.sizeof(BMIH)
+        bmi.biWidth, bmi.biHeight = w, -h
+        bmi.biPlanes, bmi.biBitCount = 1, 32
+        bmi.biCompression = 0
+        pv = _c.c_void_p()
+        hbm = _gdi32.CreateDIBSection(hdc, _c.byref(bmi), 0, _c.byref(pv), None, 0)
+        old = _gdi32.SelectObject(mem, hbm)
+        _gdi32.BitBlt(mem, 0, 0, w, h, hdc, x, y, 0x00CC0020)  # SRCCOPY
+        data = _c.string_at(pv, w * h * 4)
+        _gdi32.SelectObject(mem, old)
+        _gdi32.DeleteObject(hbm)
+        _gdi32.DeleteDC(mem)
+        return data
+    finally:
+        _user32.ReleaseDC(None, hdc)
+
+
+def _ocr_window_top(hwnd) -> str:
+    """OCR 焦点窗口客户区顶部 800x300(标题区已排除;候选窗通常在光标下方,少遮挡)"""
+    eng = _get_ocr_engine()
+    if eng is None or not hwnd:
+        return ""
+    try:
+        import ctypes as _c
+        rc = wintypes.RECT()
+        if not _user32.GetClientRect(hwnd, _c.byref(rc)):
+            return ""
+        pt = wintypes.POINT(0, 0)
+        _user32.ClientToScreen(hwnd, _c.byref(pt))
+        w = min(rc.right, 800)
+        h = min(rc.bottom, 300)
+        if w < 50 or h < 30:
+            return ""
+        bgra = _gdi_capture(pt.x, pt.y, w, h)
+        from winrt.windows.security.cryptography import CryptographicBuffer
+        from winrt.windows.graphics.imaging import (SoftwareBitmap,
+                                                    BitmapPixelFormat)
+        buf = CryptographicBuffer.create_from_byte_array(bgra)
+        sb = SoftwareBitmap(BitmapPixelFormat.BGRA8, w, h)
+        sb.copy_from_buffer(buf)
+        op = eng.recognize_async(sb)
+        res = _OCR_STATE["loop"].run_until_complete(op)
+        return (res.text or "").replace(" ", "").replace("\u3000", "")[-CTX_TAIL:]
+    except Exception as e:
+        dbg_hint = str(e)[:80]
+        CUR_CTRL["dbg"] = {"how": "ocr-error", "err": dbg_hint}
+        return ""
+
+
+def _ocr_maybe(hwnd, dbg: dict, active: bool) -> str:
+    """节流触发 OCR:活跃期 0.8s/次,空闲 3s/次(按识别耗时 ~100-400ms 定)"""
+    now = time.time()
+    interval = 0.8 if active else 3.0
+    if now - _OCR_STATE["last"] < interval:
+        return ""
+    _OCR_STATE["last"] = now
+    t0 = time.perf_counter()
+    text = _ocr_window_top(hwnd)
+    dbg["ocr_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    if text:
+        dbg["how"] = (dbg.get("how", "") + "+OCR").lstrip("+")
+    return text
 
 
 def _arr_items(arr):
@@ -296,6 +400,10 @@ def _uia_worker():
                     text = _wm_gettext(hwnd)
                     if text:
                         dbg["how"] = dbg.get("how", "") + "+WM_GETTEXT"
+                if not text and hwnd:
+                    # UIA/WM_GETTEXT 都读不到(经常发生)→ 截图 OCR 兜底
+                    dbg["uia_failed"] = True
+                    text = _ocr_maybe(hwnd, dbg, time.time() - _last_req_ts < 2)
                 text = (text or "")[-CTX_TAIL:]
                 dbg["tail"] = text[:30]
                 CUR_CTRL["dbg"] = dbg
@@ -318,8 +426,21 @@ def _ime_stage_decode(pinyin_raw: str):
     if not syls:
         return [], 0.0
     baseline = DEC.decode(syls, topk=20)
+    seen = set(baseline)
+    # zh/ch/sh 双重歧义:贪心切分把 "sh" 当 she/shen 的声母;但 "sh" 也是
+    # shehui(s+h) 的双声母简拼 → 补充全声母切分变体(beam + 声母索引池)
+    if 2 <= len(pinyin) <= 6 and all(ch in "bpmfdtnlgkhjqxrzcsyw" for ch in pinyin):
+        syls_alt = list(pinyin)
+        if syls_alt != syls:
+            for w in DEC.decode(syls_alt, topk=10):
+                if w not in seen:
+                    baseline.append(w)
+                    seen.add(w)
+            for w in DEC.initial_words(syls_alt, 24):
+                if w not in seen:
+                    baseline.append(w)
+                    seen.add(w)
     if any(len(s) == 1 for s in syls) and len(syls) <= 4:
-        seen = set(baseline)
         for w in DEC.initial_words(syls, 24):
             if w not in seen:
                 baseline.append(w)
@@ -345,6 +466,8 @@ def _ime_stage_rerank(baseline, ctrl_text: str = ""):
         ranked = [c for _, c in sorted(zip(scores, pool), key=lambda x: -x[0])]
         ai = ranked[:5]
         final = (ai + [c for c in baseline if c not in ai])[:20]
+    else:
+        final = list(baseline)[:20]
     ms = round((time.perf_counter() - t0) * 1000, 1)
     return final, ms, context
 
@@ -434,7 +557,7 @@ for _f in (REQ_F, RESP_F, COMMIT_F):
 def _ime_bridge_worker():
     last_key = None
     commit_off = 0
-    global _last_req_ts
+    global _last_req_ts, _latest_key
     while True:
         try:
             # 上屏回流(增量读):文本已自然出现在焦点控件中,由 UIA 线程纳入上下文;
@@ -459,11 +582,17 @@ def _ime_bridge_worker():
                     # 基线立即写(2ms,词频序注释 频·n,带当前上下文标 AI计算中);
                     # LLM 重排放后台线程——看门狗永不被阻塞,新按键的基线总能在
                     # Lua 窗口内到达(修复候选窗偶发消失);final 赶上则整体替换
-                    _write_bridge_resp(req, "base", ms1, baseline,
+                    _write_bridge_resp(req, "base", ms1, baseline[:20],
                                        ctrl_text[-30:], ai_n=0)
                     last_key = key
+                    _latest_key = key
 
-                    def _finalize(req=req, baseline=baseline, ms1=ms1, ctrl_text=ctrl_text):
+                    def _finalize(req=req, baseline=baseline, ms1=ms1,
+                                  ctrl_text=ctrl_text, key=key):
+                        # 连打时跳过积压请求,只算最新——保证最后一键的 final
+                        # 及时算完(用户停止输入时,首选一定是 AI 排序结果)
+                        if key != _latest_key:
+                            return
                         try:
                             final, ms2, ctx_used = _ime_stage_rerank(baseline, ctrl_text)
                             ms = round(ms1 + ms2, 1)
@@ -479,7 +608,27 @@ def _ime_bridge_worker():
         time.sleep(0.015)
 
 
+def _warmup():
+    """CUDA Graph 分桶预热:遍历常用形状组合建桶(ctx 8 的倍数 × 候选 4 的倍数,
+    批=10 重排池),消除新桶首查 ~300ms 卡顿——final 几乎总能赶在 Lua 窗口内,
+    用户停止输入时首选也一定是 AI 排序结果。逐桶加锁让路用户请求。"""
+    time.sleep(3)
+    n = 0
+    try:
+        pad_id = RR.tok.pad_token_id or RR.tok.eos_token_id
+        for lctx in range(8, GRAPH_MAX_CTX + 1, 8):
+            for lc in (4, 8, 12, 16, 20):
+                with _ENGINE_LOCK:
+                    RR._get_bucket(10, lctx, lc, pad_id)
+                n += 1
+                time.sleep(0.05)
+        print(f"[warmup] 图桶预热完成 {n} 桶", flush=True)
+    except Exception as e:
+        print(f"[warmup] 预热失败(已建 {n} 桶):", e, flush=True)
+
+
 if __name__ == "__main__":
     threading.Thread(target=_uia_worker, daemon=True).start()
     threading.Thread(target=_ime_bridge_worker, daemon=True).start()
+    threading.Thread(target=_warmup, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
