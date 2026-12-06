@@ -111,7 +111,7 @@ ime-prototype/
 ```powershell
 # 0) 环境:Python 3.10+,RTX GPU 可选(CPU 也能跑,重排 ~1s/批)
 python -m venv .venv
-.venv\Scripts\pip install pypinyin jieba fastapi uvicorn pydantic transformers datasets
+.venv\Scripts\pip install pypinyin jieba fastapi uvicorn pydantic transformers datasets comtypes
 .venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu126 --no-cache-dir
 
 # 1) 构建词库(首次)
