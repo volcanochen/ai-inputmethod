@@ -22,7 +22,7 @@
 9. ✅ M1 离线验证:评测集 + 基线解码器 + LLM 上下文重排,量化收益(基线 top1 24.3% → 重排 32.1%)。
 10. ✅ M2 解码器升级:句内 bigram、解码 top-10 召回 32% → 60%+(实际达成 68.6%),重排延迟压缩(实测 43.6ms)。
 11. ✅ M2.5 延迟优化:前缀 KV 复用 + CUDA Graph + 可选 int8 量化,重排 50.6→14.6ms(3.5×),精度零损失(top1/top5 完全持平),显存 0.93→0.75GB(int8)。
-12. ✅ M3 接入输入法壳:已完成 Rime/Weasel 路线——安装小狼毫 0.17.4,`rime/ai_pinyin.schema.yaml` + `rime/lua/ai_translator.lua`(lua_translator 经 io.popen curl 调用引擎服务),引擎新增 IME 通道(/api/ime/translate 候选查询、/api/ime/commit 上屏回流前文滑窗);实机部署部署无错误,IME 通道实测同一拼音串在回流前文下首选由"省直"→"升值"(解码+重排 28~41ms,首查含 CUDA Graph 建桶 450ms)。备选自研 TSF 未启用。已知边界:Rime 会话读不到外部应用文本,前文=经本输入法上屏的滑窗,demo 提供外部前文注入模拟,UIA 自动读取留作 M3.5。
+12. ✅ M3 接入输入法壳:已完成 Rime/Weasel 路线——安装小狼毫 0.17.4,`rime/ai_pinyin.schema.yaml` + `rime/lua/ai_translator.lua`(lua_translator 对接引擎服务),引擎新增 IME 通道(/api/ime/translate、/api/ime/commit 上屏回流前文滑窗、/api/ime/override 外部前文注入);IME 通道实测同一拼音串在回流前文下首选由"省直"→"升值"。⚠️ 实测教训(第 19 条):初版 Lua 经 io.popen/curl 同步 HTTP,在输入服务进程内存在死锁风险,导致切到该输入法时系统级卡死(用户重启两次);已重构为**本地文件桥**(request/response/commit 三文件,看门狗 15ms 轮询,Lua 侧有界文件轮询≤100ms,无进程 spawn 无网络阻塞)。备选自研 TSF 未启用。已知边界:Rime 会话读不到外部应用文本,前文=经本输入法上屏的滑窗,UIA 自动读取留作 M3.5。
 13. 📋 M4 产品化:用户词库实时回流、增量微调、安装签名分发。
 
 ## 四、本次新增需求(2026-12-06)
@@ -35,3 +35,7 @@
 
 17. 🧭 **int8 量化在本机不能降低重排延迟,定位调整为显存优化**:实测本机(Windows/WDDM,RTX 3080 Ti)的瓶颈是 kernel 发射开销(~26µs/次,一次 0.5B 前向固定 ~35ms 发射成本,纯计算仅需 ~2ms),int8 减少的计算量对延迟几乎无贡献;且 torchao 0.18 在本环境(torch 2.14.1+cu126/Windows)动态与 weight-only 量化均输出 NaN,已改为手写 weight-only int8(显存 0.93→0.75GB,精度零损失,但反量化开销使延迟 31.1ms 反而高于 fp16 图路径的 14.6ms)。结论:默认配置用 fp16+CUDA Graph,int8 仅作为显存敏感场景的可选项。
 18. 🧭 **CUDA Graph 是本机延迟优化的核心手段**:把"前缀前向→KV 扩批→尾部前向→打分"整条计算录成 CUDA Graph 一次发射,按(批大小×前文长×候选长)分桶缓存,重排延迟 50.6ms→14.6ms(3.5×)且精度零损失;单靠前缀 KV 复用在 eager 模式下因发射开销翻倍反而更慢(99ms vs 56ms),必须与 CUDA Graph 组合。后续所有延迟优化工作应优先围绕"减少 kernel 发射次数"展开,而非减少 FLOPs。
+
+## 六、M3 实测教训(2026-12-06)
+
+19. 🧭 **输入法服务进程(WeaselServer)内严禁同步进程 spawn 与网络阻塞调用**:初版 Lua Translator 在 io.popen 里同步调 curl 走 HTTP,用户切到该输入法时整个系统卡死(重启两次才恢复,事件日志无崩溃记录,判定为服务挂死——WeaselServer 一挂全系统文本输入均无响应)。结论:IME Lua 侧只允许有界本地文件 I/O;引擎交互一律走文件桥(请求/响应原子替换 + 上屏增量追加),引擎宕机时最坏表现为"无候选"而非系统冻结。凡是"输入法壳 ↔ 外部引擎"的集成,都应先问一句:按键线程上有没有可能无限阻塞的点?

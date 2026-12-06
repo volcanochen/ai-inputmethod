@@ -7,6 +7,7 @@
 """
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "ime-prototype", "src")))
@@ -148,32 +149,39 @@ def index():
 # 外部应用文本场景;UIA 自动读取留作 M3.5)
 IME = {"ctx": "", "ver": 0, "override": None, "last_ms": 0.0, "last_ctx": ""}
 IME_CTX_MAX = 200  # 前文滑窗字符数(与 LLMReranker 96 token 窗口对应,留余量)
+_ENGINE_LOCK = threading.Lock()  # CUDA Graph 分桶缓存非线程安全,HTTP 与文件桥共用
 
 
-@app.get("/api/ime/translate")
-def ime_translate(p: str, ctx: str = None):
-    """Lua Translator 通道:返回纯文本行 "候选\t注释",末行 MS\t<总耗时>"""
-    pinyin = p.replace(" ", "").replace("'", "").lower()
-    context = (ctx if ctx is not None else IME["override"]) or IME["ctx"]
-    IME["last_ctx"] = context
-    if not pinyin:
-        return PlainTextResponse("MS\t0")
+def _ime_compute(pinyin: str):
+    """音节切分 → 词格解码 → LLM 重排,返回 (候选[(文本,注释)], 耗时ms)"""
+    pinyin = pinyin.replace(" ", "").replace("'", "").lower()
     t0 = time.perf_counter()
     syls = segment_pinyin(pinyin)
     if not syls:
-        return PlainTextResponse("MS\t0")
+        return [], 0.0
     baseline = DEC.decode(syls, topk=10)
+    context = IME["override"] or IME["ctx"]
+    IME["last_ctx"] = context
     if baseline and context:
-        scores = RR.score_batch(context, baseline)
+        with _ENGINE_LOCK:
+            scores = RR.score_batch(context, baseline)
         baseline = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
     ms = round((time.perf_counter() - t0) * 1000, 1)
+    lines = [("AI" if i == 0 else f"第{i + 1}", c) for i, c in enumerate(baseline)]
+    lines = [(c, n) for n, c in lines]
+    return lines, ms
+
+
+@app.get("/api/ime/translate")
+def ime_translate(p: str):
+    """Lua Translator 通道:返回纯文本行 "候选\t注释",末行 MS\t<总耗时>"""
+    if not p.strip():
+        return PlainTextResponse("MS\t0")
+    lines, ms = _ime_compute(p)
     IME["last_ms"] = ms
-    lines = []
-    for i, c in enumerate(baseline):
-        note = "AI" if i == 0 else f"第{i + 1}"
-        lines.append(f"{c}\t{note}")
-    lines.append(f"MS\t{ms}")
-    return PlainTextResponse("\n".join(lines))
+    out = [f"{t}\t{n}" for t, n in lines]
+    out.append(f"MS\t{ms}")
+    return PlainTextResponse("\n".join(out))
 
 
 @app.get("/api/ime/commit")
@@ -203,5 +211,54 @@ def ime_override(req: OverrideReq):
     return {"ok": True, "override": IME["override"]}
 
 
+# ---------------- M3 文件桥:替代 Lua 内 io.popen/curl(导致 WeaselServer 挂死) ----------------
+# Lua 每次按键写 request.txt;看门狗 15ms 轮询,变化即计算并原子替换 response.txt;
+# Lua 上屏时追加 commit.txt,看门狗读增量回流前文滑窗。Lua 侧只做本地文件读写,
+# 无进程 spawn、无网络阻塞,从根上消除输入服务死锁。
+BRIDGE_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Rime", "ai_bridge")
+REQ_F = os.path.join(BRIDGE_DIR, "request.txt")
+RESP_F = os.path.join(BRIDGE_DIR, "response.txt")
+COMMIT_F = os.path.join(BRIDGE_DIR, "commit.txt")
+os.makedirs(BRIDGE_DIR, exist_ok=True)
+for _f in (REQ_F, RESP_F, COMMIT_F):
+    if not os.path.exists(_f):
+        open(_f, "w", encoding="utf-8").close()
+
+
+def _ime_bridge_worker():
+    last_key = None
+    commit_off = 0
+    while True:
+        try:
+            # 上屏回流(增量读)
+            if os.path.exists(COMMIT_F):
+                with open(COMMIT_F, "r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(commit_off)
+                    data = f.read()
+                    commit_off = f.tell()
+                for chunk in data.splitlines():
+                    if chunk:
+                        IME["ctx"] = (IME["ctx"] + chunk)[-IME_CTX_MAX:]
+                        IME["ver"] += 1
+            # 候选计算(请求或前文变化才算,只算最新)
+            if os.path.exists(REQ_F):
+                with open(REQ_F, "r", encoding="utf-8", errors="ignore") as f:
+                    req = f.read().strip()
+                key = f"{req}|{IME['ver']}|{IME['override'] or ''}"
+                if req and key != last_key:
+                    lines, ms = _ime_compute(req)
+                    tmp = RESP_F + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(f"p={req}\nMS={ms}\n")
+                        for t, n in lines:
+                            f.write(f"C={t}\t{n}\n")
+                    os.replace(tmp, RESP_F)
+                    last_key = key
+        except Exception:
+            pass
+        time.sleep(0.015)
+
+
 if __name__ == "__main__":
+    threading.Thread(target=_ime_bridge_worker, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")

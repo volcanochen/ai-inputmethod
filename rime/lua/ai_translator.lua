@@ -1,43 +1,34 @@
 -- -*- coding: utf-8 -*-
--- AI 拼音输入法 Lua Translator(M3)
--- 通过 HTTP 调用本地引擎服务(demo/server.py):
---   GET /api/ime/translate?p=<拼音串>  → 候选行 "文本\t注释"
---   GET /api/ime/commit?t=<上屏文本>   → 上屏文本回流,维护跨应用前文滑窗
--- 引擎侧完成:音节切分 → 词格解码 → LLM 上下文重排(前缀KV复用 + CUDA Graph)
+-- AI 拼音输入法 Lua Translator(M3,文件桥版)
+-- 与引擎服务(demo/server.py)通过本地文件桥通信,不再使用 io.popen/curl——
+-- 进程 spawn 在输入服务进程(WeaselServer)内有挂死风险(M3 实测导致系统级卡死)。
+--   request.txt : Lua 写当前拼音串
+--   response.txt: 引擎看门狗原子替换 "p=<拼音>\nMS=<耗时>\nC=候选\t注释"
+--   commit.txt  : Lua 追加上屏文本,引擎读增量回流前文滑窗
+-- Lua 侧只做本地小文件读写(微秒级,有界轮询≤100ms),引擎宕机时最坏是无候选,不会挂死。
 
-local HTTP = "http://127.0.0.1:8765"
+local BRIDGE = (os and os.getenv and os.getenv("APPDATA") or "") .. "\\Rime\\ai_bridge"
 
-local function urlencode(s)
-  s = tostring(s)
-  local out = {}
-  for i = 1, #s do
-    local b = s:byte(i)
-    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
-       or b == 45 or b == 46 or b == 95 or b == 126 then
-      out[#out + 1] = string.char(b)
-    else
-      out[#out + 1] = string.format("%%%02X", b)
-    end
-  end
-  return table.concat(out)
-end
-
-local function http_get(path)
-  local ok, f = pcall(io.popen,
-    string.format('curl.exe -s -m 8 "%s%s"', HTTP, path), "r")
-  if not ok or not f then return nil end
-  local out = f:read("*a")
+local function read_file(path)
+  local f = io.open(path, "r")
+  if not f then return nil end
+  local d = f:read("*a")
   f:close()
-  if out == nil or out == "" then return nil end
-  return out
+  return d
 end
 
--- 缓存:同一输入码不重复查询(选词/翻页不会重触发 translate,
--- 但 librime 可能对同一 segment 多次调用)
-local cache = { input = nil, cands = nil }
+local function write_file(path, content, mode)
+  local f = io.open(path, mode or "w")
+  if not f then return false end
+  f:write(content)
+  f:close()
+  return true
+end
+
+-- 缓存:同一输入码不重复发起请求
+local cache = { input = nil, cands = nil, ms = nil }
 
 local function translate(input, seg, env)
-  -- 整句输入(第一个 segment)才走引擎
   if seg.start ~= 0 or seg._end ~= #input then return end
   if not input:match("^[a-z']+$") then return end
 
@@ -48,41 +39,54 @@ local function translate(input, seg, env)
     return
   end
 
-  local cands = {}
-  local resp = http_get("/api/ime/translate?p=" .. urlencode(input))
-  if resp then
-    local ms = resp:match("MS\t(%S+)") or ""
-    for line in resp:gmatch("[^\r\n]+") do
-      if not line:match("^MS\t") then
-        local text, comment = line:match("^(.-)\t(.*)$")
-        if text and #text > 0 then
-          cands[#cands + 1] = { text = text, comment = comment or "" }
+  -- 发起请求,并在有界窗口内轮询响应(本地文件读无阻塞风险)
+  write_file(BRIDGE .. "\\request.txt", input .. "\n")
+  local cands, ms = {}, nil
+  local deadline = os.clock() + 0.10
+  while os.clock() < deadline do
+    local resp = read_file(BRIDGE .. "\\response.txt")
+    if resp and #resp > 0 then
+      local p = resp:match("^p=([^\r\n]+)")
+      if p == input then
+        ms = resp:match("\nMS=([^\r\n]+)")
+        for line in resp:gmatch("[^\r\n]+") do
+          local text, comment = line:match("^C=(.-)\t(.*)$")
+          if text and #text > 0 then
+            cands[#cands + 1] = { text = text, comment = comment or "" }
+          end
         end
+        break
       end
-    end
-    if ms ~= "" then
-      cands.comment_ms = ms
     end
   end
 
   for i, c in ipairs(cands) do
     local comment = c.comment
-    if i == 1 and cands.comment_ms then
-      comment = comment .. " ⚡" .. cands.comment_ms .. "ms"
+    if i == 1 and ms then
+      comment = comment .. " ⚡" .. ms .. "ms"
     end
     yield(Candidate("ai", seg.start, seg._end, c.text, comment))
   end
   cache.input = input
   cache.cands = cands
+  cache.ms = ms
 end
 
--- 上屏回流:每次 commit 把文本上报引擎,作为下一次输入的前文
+-- 上屏回流:每次 commit 把文本追加到桥文件,引擎看门狗读增量并入前文滑窗
 local function init(env)
+  -- 桥目录:优先 APPDATA 环境变量,回退到 schema 里的 ai_bridge_dir
+  local dir = (os and os.getenv and os.getenv("APPDATA") or "")
+  if dir ~= "" then
+    dir = dir .. "\\Rime\\ai_bridge"
+  else
+    dir = env.engine.schema.config:get_string("ai_bridge_dir") or ""
+  end
+  BRIDGE = dir
   env.commit_conn = env.engine.context.commit_notifier:connect(function(ctx)
     local text = ctx:get_commit_text()
     if text and #text > 0 then
-      http_get("/api/ime/commit?t=" .. urlencode(text))
-      cache.input = nil  -- 前文已变,清缓存
+      write_file(BRIDGE .. "\\commit.txt", text .. "\n", "a")
+      cache.input = nil
       cache.cands = nil
     end
   end)

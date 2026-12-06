@@ -4,11 +4,14 @@
 schema:
   schema_id: ai_pinyin
   name: AI 拼音
-  version: "1.0"
+  version: "1.1"
   author: volcanochen
-  description: 上下文感知拼音输入法 - 词格解码 + 本地 LLM 上下文重排
+  description: 上下文感知拼音输入法 - 词格解码 + 本地 LLM 上下文重排(文件桥版,无进程 spawn)
   dependencies:
     - default
+
+# 文件桥目录(schema 配置回退,正常情况下 Lua 从 APPDATA 环境变量推导)
+ai_bridge_dir: C:/Users/volcano/AppData/Roaming/Rime/ai_bridge
 
 engine:
   processors:
