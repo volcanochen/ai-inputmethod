@@ -40,22 +40,27 @@ local function translate(input, seg, env)
   end
 
   -- 发起请求,并在有界窗口内轮询响应(本地文件读无阻塞风险)
+  -- 两阶段协议:S=base(词格解码,毫秒级先出)/S=final(LLM 重排完成替换)
+  -- 窗口内拿到 final 用 final;超时只有 base 也 yield 基线候选(单字/新桶不再空窗)
   write_file(BRIDGE .. "\\request.txt", input .. "\n")
   local cands, ms = {}, nil
-  local deadline = os.clock() + 0.10
+  local deadline = os.clock() + 0.12
   while os.clock() < deadline do
     local resp = read_file(BRIDGE .. "\\response.txt")
     if resp and #resp > 0 then
       local p = resp:match("^p=([^\r\n]+)")
       if p == input then
-        ms = resp:match("\nMS=([^\r\n]+)")
+        local stage = resp:match("\nS=([^\r\n]+)")
+        local cur = {}
         for line in resp:gmatch("[^\r\n]+") do
           local text, comment = line:match("^C=(.-)\t(.*)$")
           if text and #text > 0 then
-            cands[#cands + 1] = { text = text, comment = comment or "" }
+            cur[#cur + 1] = { text = text, comment = comment or "" }
           end
         end
-        break
+        ms = resp:match("\nMS=([^\r\n]+)")
+        cands = cur
+        if stage == nil or stage == "final" then break end
       end
     end
   end

@@ -1,0 +1,6 @@
+# 小狼毫界面定制:输入字母(组件串)永远内联在光标处,不随候选窗出现而跳动
+customization:
+  distribution_code_name: Weasel
+  distribution_version: 0.17.4
+patch:
+  "style/inline_preedit": true

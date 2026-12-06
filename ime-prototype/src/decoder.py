@@ -21,6 +21,35 @@ LAMBDA = 1.0   # bigram 共现加分权重
 BEAM_NODE = 40   # 每个位置全局保留的状态数
 BEAM_WORD = 5    # 每个位置每个尾词保留的状态数
 PMI_CAP = 15.0   # 单词对加分上限(抑制低频偶然共现)
+INITIAL_CAND_CAP = 30  # 简拼匹配路径每个区段返回的候选上限(按词频取)
+
+# 标准拼音音节表(声母 x 韵母),用于词库拼音串的音节再切分
+_VALID_SYLS = set()
+for _ini in ['', 'b', 'p', 'm', 'f', 'd', 't', 'n', 'l', 'g', 'k', 'h', 'j', 'q', 'x',
+             'zh', 'ch', 'sh', 'r', 'z', 'c', 's', 'y', 'w']:
+    for _fin in ['a', 'o', 'e', 'i', 'u', 'v', 'ai', 'ei', 'ui', 'ao', 'ou', 'iu', 'ie', 've',
+                 'er', 'an', 'en', 'in', 'un', 'vn', 'ang', 'eng', 'ing', 'ong',
+                 'ia', 'iao', 'ian', 'iang', 'iong', 'ua', 'uo', 'uai', 'uan', 'uang',
+                 'ue', 'un', 'ueng']:
+        _VALID_SYLS.add(_ini + _fin)
+
+
+def split_syllables(py: str):
+    """把连续拼音串贪心切分回音节(最长匹配);切不出合法音节的字符单切。
+    词库 py 是逐字拼音直接拼接,与逐字边界可能不一致(如 xian),由调用方校验音节数。"""
+    out, i = [], 0
+    while i < len(py):
+        matched = None
+        for ln in range(min(6, len(py) - i), 0, -1):
+            piece = py[i:i + ln]
+            if piece in _VALID_SYLS:
+                matched = piece
+                break
+        if matched is None:
+            matched = py[i]
+        out.append(matched)
+        i += len(matched)
+    return out
 
 
 class Decoder:
@@ -35,6 +64,19 @@ class Decoder:
             if n <= MAX_SPAN:
                 self.by_key[(e["py"], n)].append((e["w"], e["fr"]))
         self.logp_cache = {}
+
+        # 简拼索引(M3.5):声母序列 + 音节数 -> [(word, freq, py)]
+        # 查询段中单字母声母可与该声母任意韵母的音节匹配;全拼段要求精确匹配
+        self.by_initial = defaultdict(list)
+        for e in data["entries"]:
+            n = len(e["w"])
+            if n < 1 or n > MAX_SPAN:
+                continue
+            syls = split_syllables(e["py"])
+            if len(syls) != n:  # 贪心切分与逐字边界不一致(如 xian),放弃声母索引
+                continue
+            self.by_initial[("".join(s[0] for s in syls), n)].append((e["w"], e["fr"], e["py"]))
+        self.syl_cache = {}
 
         # 句内 bigram(可选,bigram.json 不存在时退化为纯 unigram)
         self.bigram = {}
@@ -69,9 +111,37 @@ class Decoder:
         return min(PMI_CAP, max(0.0, pmi))
 
     def candidates_at(self, syls, i, j):
-        """i..j(不含) 音节段对应的所有词"""
-        py = "".join(syls[i:j])
-        return self.by_key.get((py, j - i), [])
+        """i..j(不含) 音节段对应的所有词。
+        段含单字母声母(简拼)时走声母索引:声母段匹配任意同声母音节,全拼段精确匹配。"""
+        segs = syls[i:j]
+        py = "".join(segs)
+        n = j - i
+        if all(len(s) > 1 for s in segs):
+            return self.by_key.get((py, n), [])
+        q_init = "".join(s[0] if len(s) > 1 else s for s in segs)
+        out = []
+        for w, fr, wpy in self.by_initial.get((q_init, n), []):
+            wsyls = self.syl_cache.get(wpy)
+            if wsyls is None:
+                wsyls = self.syl_cache[wpy] = split_syllables(wpy)
+            ok = True
+            for seg, ws in zip(segs, wsyls):
+                if len(seg) > 1 and seg != ws:
+                    ok = False
+                    break
+            if ok:
+                out.append((w, fr))
+        out.sort(key=lambda x: -x[1])
+        return out[:INITIAL_CAND_CAP]
+
+    def initial_words(self, syls, limit=24):
+        """简拼补充池:整段声母序列直接按词频取词(绕过 beam 的 unigram 偏置)。
+        简拼歧义大,unigram 无法判别,交给上层 LLM 上下文重排(核心命题主场)。"""
+        if not syls:
+            return []
+        q_init = "".join(s[0] if len(s) > 1 else s for s in syls)
+        words = sorted(self.by_initial.get((q_init, len(syls)), []), key=lambda x: -x[1])
+        return [w for w, _, _ in words[:limit]]
 
     def decode(self, text_or_syls, topk=10):
         """输入:中文目标句(自动转拼音)或音节列表;返回 topk 个候选句(得分降序,去重)"""

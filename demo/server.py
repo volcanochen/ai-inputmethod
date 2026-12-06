@@ -81,6 +81,11 @@ EXAMPLES = [
 ]
 for e in EXAMPLES:
     e["pinyin"] = "".join(lazy_pinyin(e["target"], errors="ignore"))
+# 简拼示例(手工指定输入码;声母歧义由 LLM 上下文判别)
+EXAMPLES.append({"title": "简拼tc→天才", "context": "他的智商很高，是个",
+                 "target": "天才", "pinyin": "tc"})
+EXAMPLES.append({"title": "简拼tianc→天才", "context": "他的智商很高，是个",
+                 "target": "天才", "pinyin": "tianc"})
 
 
 @app.get("/api/examples")
@@ -104,9 +109,15 @@ def candidates(req: Req):
     if not syls:
         return {"steps": steps, "baseline": [], "rerank": [], "total_ms": steps[0]["ms"]}
 
-    # Step 2: 词格解码(基线,无上下文)
+    # Step 2: 词格解码(基线,无上下文;含简拼段的补充声母索引高频词)
     t0 = time.perf_counter()
-    baseline = DEC.decode(syls, topk=20)
+    baseline = DEC.decode(syls, topk=10)
+    if any(len(s) == 1 for s in syls) and len(syls) <= 4:
+        seen = set(baseline)
+        for w in DEC.initial_words(syls, 32):
+            if w not in seen:
+                baseline.append(w)
+                seen.add(w)
     dec_ms = round((time.perf_counter() - t0) * 1000, 2)
     steps.append({
         "name": "词格解码(基线)", "icon": "🕸️",
@@ -152,34 +163,64 @@ IME_CTX_MAX = 200  # 前文滑窗字符数(与 LLMReranker 96 token 窗口对应
 _ENGINE_LOCK = threading.Lock()  # CUDA Graph 分桶缓存非线程安全,HTTP 与文件桥共用
 
 
-def _ime_compute(pinyin: str):
-    """音节切分 → 词格解码 → LLM 重排,返回 (候选[(文本,注释)], 耗时ms)"""
-    pinyin = pinyin.replace(" ", "").replace("'", "").lower()
+def _ime_stage_decode(pinyin_raw: str):
+    """阶段1:音节切分 + 词格解码(约 2ms,必有结果,含简拼段)。
+    含简拼段时补充声母索引高频词(beam 的 unigram 偏置会漏掉低频正确词),
+    池子扩到 ~34 交给 LLM 上下文判别。"""
+    pinyin = pinyin_raw.replace(" ", "").replace("'", "").lower()
     t0 = time.perf_counter()
     syls = segment_pinyin(pinyin)
     if not syls:
         return [], 0.0
     baseline = DEC.decode(syls, topk=10)
+    if any(len(s) == 1 for s in syls) and len(syls) <= 4:
+        seen = set(baseline)
+        for w in DEC.initial_words(syls, 32):
+            if w not in seen:
+                baseline.append(w)
+                seen.add(w)
+    ms = round((time.perf_counter() - t0) * 1000, 1)
+    return baseline, ms
+
+
+def _ime_stage_rerank(baseline):
+    """阶段2:LLM 上下文重排(约 15~40ms,新桶首查 300ms+;无前文时跳过)"""
     context = IME["override"] or IME["ctx"]
     IME["last_ctx"] = context
+    t0 = time.perf_counter()
+    final = list(baseline)
     if baseline and context:
         with _ENGINE_LOCK:
             scores = RR.score_batch(context, baseline)
-        baseline = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
+        final = [c for _, c in sorted(zip(scores, baseline), key=lambda x: -x[0])]
     ms = round((time.perf_counter() - t0) * 1000, 1)
-    lines = [("AI" if i == 0 else f"第{i + 1}", c) for i, c in enumerate(baseline)]
-    lines = [(c, n) for n, c in lines]
-    return lines, ms
+    return final, ms
+
+
+def _ime_lines(cands):
+    return [(c, "AI" if i == 0 else f"第{i + 1}") for i, c in enumerate(cands)]
+
+
+def _write_bridge_resp(req: str, stage: str, ms: float, cands):
+    """原子写桥响应;p/MS/S 三行头 + C= 候选行"""
+    tmp = RESP_F + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"p={req}\nMS={ms}\nS={stage}\n")
+        for t, n in _ime_lines(cands):
+            f.write(f"C={t}\t{n}\n")
+    os.replace(tmp, RESP_F)
 
 
 @app.get("/api/ime/translate")
 def ime_translate(p: str):
-    """Lua Translator 通道:返回纯文本行 "候选\t注释",末行 MS\t<总耗时>"""
+    """Lua Translator 兼容通道(同步两阶段):返回纯文本行 "候选\t注释",末行 MS\t<总耗时>"""
     if not p.strip():
         return PlainTextResponse("MS\t0")
-    lines, ms = _ime_compute(p)
+    baseline, ms1 = _ime_stage_decode(p)
+    final, ms2 = _ime_stage_rerank(baseline)
+    ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
-    out = [f"{t}\t{n}" for t, n in lines]
+    out = [f"{t}\t{n}" for t, n in _ime_lines(final)]
     out.append(f"MS\t{ms}")
     return PlainTextResponse("\n".join(out))
 
@@ -240,19 +281,19 @@ def _ime_bridge_worker():
                     if chunk:
                         IME["ctx"] = (IME["ctx"] + chunk)[-IME_CTX_MAX:]
                         IME["ver"] += 1
-            # 候选计算(请求或前文变化才算,只算最新)
+            # 候选计算(请求或前文变化才算,只算最新);两阶段:基线先写,
+            # LLM 完成后替换——单字/新桶首查时 Lua 也能立即拿到基线候选
             if os.path.exists(REQ_F):
                 with open(REQ_F, "r", encoding="utf-8", errors="ignore") as f:
                     req = f.read().strip()
                 key = f"{req}|{IME['ver']}|{IME['override'] or ''}"
                 if req and key != last_key:
-                    lines, ms = _ime_compute(req)
-                    tmp = RESP_F + ".tmp"
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        f.write(f"p={req}\nMS={ms}\n")
-                        for t, n in lines:
-                            f.write(f"C={t}\t{n}\n")
-                    os.replace(tmp, RESP_F)
+                    baseline, ms1 = _ime_stage_decode(req)
+                    _write_bridge_resp(req, "base", ms1, baseline)
+                    final, ms2 = _ime_stage_rerank(baseline)
+                    ms = round(ms1 + ms2, 1)
+                    _write_bridge_resp(req, "final", ms, final)
+                    IME["last_ms"] = ms
                     last_key = key
         except Exception:
             pass
