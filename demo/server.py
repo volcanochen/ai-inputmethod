@@ -131,7 +131,7 @@ def candidates(req: Req):
             "input": f"前文:「{req.context or '(无)'}」 + {len(baseline)} 个候选",
             "output": rank_changes,
             "ms": llm_ms,
-            "note": "Qwen2.5-0.5B 本地推理,按 log P(候选|前文) 排序",
+            "note": "Qwen2.5-0.5B 本地推理,按 log P(候选|前文) 排序(M2.5: 前缀KV复用 + CUDA Graph 加速)",
         })
 
     total = round(sum(s["ms"] for s in steps), 2)

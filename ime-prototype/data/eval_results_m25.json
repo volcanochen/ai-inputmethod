@@ -1,0 +1,29 @@
+{
+ "n": 140,
+ "topk": 10,
+ "configs": {
+  "M2_fp16_全量重算": {
+   "avg_ms": 50.6,
+   "top1": 95,
+   "top5": 96
+  },
+  "M25_fp16_KV复用+图": {
+   "avg_ms": 14.6,
+   "top1": 95,
+   "top5": 96
+  },
+  "M25_int8_KV复用+图": {
+   "avg_ms": 31.1,
+   "top1": 95,
+   "top5": 96
+  }
+ },
+ "gpu_mem_gb_fp16": 0.93,
+ "gpu_mem_gb_int8": 0.75,
+ "summary": {
+  "latency_speedup_fp16": 3.47,
+  "top1_drop_fp16_pp": 0.0,
+  "top1_drop_int8_pp": 0.0,
+  "mem_save": "0.93 -> 0.75 GB"
+ }
+}
