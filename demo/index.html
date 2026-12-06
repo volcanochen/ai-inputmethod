@@ -122,7 +122,13 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
         <label>拼音输入(模拟键盘按键)</label>
         <input type="text" id="m3py" value="zhizhegupiaolianxusantianchixushengzhi" spellcheck="false" style="font-family:var(--mono)">
         <label>外部前文注入(可选——覆盖控件上下文,模拟任意场景)</label>
-        <textarea id="m3ov" rows="2" placeholder="留空则使用焦点控件上下文(UIA 读取)"></textarea>
+        <textarea id="m3ov" rows="2" placeholder="留空则使用焦点控件上下文(UIA/OCR)"></textarea>
+        <label>上下文获取优先级</label>
+        <select id="m3prio" style="width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--tx)">
+          <option value="auto">auto — UIA → WM → OCR 兜底(推荐)</option>
+          <option value="ocr_first">ocr_first — OCR 第一优先级(截屏优先)</option>
+          <option value="ocr">ocr — 仅 OCR</option>
+        </select>
         <div class="opts">
           <button id="m3run">经 IME 通道查候选 ▶</button>
           <button class="ghost" id="m3commit">上屏首选(演示回流上报)</button>
@@ -260,6 +266,11 @@ $('m3ocr').addEventListener('click',async()=>{
   m3refreshCtx();
   $('m3ctx').textContent=c.ok?('OCR('+c.ocr_ms+'ms): '+c.ctx):'OCR 未识别到文本';
 });
+$('m3prio').addEventListener('change',async e=>{
+  await api('/api/ime/config',{ctx_priority:e.target.value});
+  m3refreshCtx();
+});
+(async()=>{try{const c=await(await fetch('/api/ime/config')).json();$('m3prio').value=c.ctx_priority||'auto';}catch(e){}})();
 m3refreshCtx();
 </script>
 </body>

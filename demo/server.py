@@ -170,6 +170,8 @@ CTX_VER = 0  # 控件上下文变化计数(进请求键,保证重排不取旧上
 _last_req_ts = 0.0
 _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 _last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
+IME_CFG = {"ctx_priority": "auto"}  # 上下文优先级: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
+OCR_HUD = {"state": "待机", "text": ""}  # OCR 状态浮窗内容(HUD 线程定时读)
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -253,6 +255,12 @@ def _ocr_window_top(hwnd) -> str:
         return ""
     try:
         import ctypes as _c
+        # 引擎自身窗口(HUD 浮窗)必无用户文本,跳过——否则会把自己的状态文本
+        # 识别成上下文(实测发生过)
+        _pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, _c.byref(_pid))
+        if _pid.value == os.getpid():
+            return ""
         hwnd = _user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT 顶层窗口
         wr = wintypes.RECT()
         if not _user32.GetWindowRect(hwnd, _c.byref(wr)):
@@ -318,17 +326,27 @@ def _ocr_window_top(hwnd) -> str:
 
 
 def _ocr_maybe(hwnd, dbg: dict, active: bool) -> str:
-    """节流触发 OCR:活跃期 0.5s/次,空闲 2s/次(单次识别 ~100-400ms)"""
+    """节流触发 OCR:活跃期 0.5s/次,空闲 2s/次(单次识别 ~100-400ms)。
+    节流窗口内返回上次识别结果(ocr_first 模式下当作实时上下文用)。
+    状态同步到 OCR_HUD 浮窗。"""
     now = time.time()
     interval = 0.5 if active else 2.0
     if now - _OCR_STATE["last"] < interval:
-        return ""
+        return _OCR_STATE.get("last_text", "")
     _OCR_STATE["last"] = now
+    OCR_HUD["state"] = "截屏中…(PrintWindow 目标窗口)"
     t0 = time.perf_counter()
     text = _ocr_window_top(hwnd)
-    dbg["ocr_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    ms = round((time.perf_counter() - t0) * 1000, 1)
+    dbg["ocr_ms"] = ms
     if text:
         dbg["how"] = (dbg.get("how", "") + "+OCR").lstrip("+")
+        _OCR_STATE["last_text"] = text
+        OCR_HUD["state"] = f"识别完成 {ms}ms"
+        OCR_HUD["text"] = text
+    else:
+        OCR_HUD["state"] = f"识别完成 {ms}ms(无文字)"
+        OCR_HUD["text"] = ""
     return text
 
 
@@ -336,16 +354,16 @@ def _ocr_maybe(hwnd, dbg: dict, active: bool) -> str:
 def ime_ocr_now():
     """手动立即截图识别(跳过节流):读不到控件时从 demo 点一下,马上更新上下文"""
     global CTX_VER
-    hwnd = (CUR_CTRL.get("dbg") or {}).get("hwnd") or _user32.GetForegroundWindow()
-    _OCR_STATE["last"] = time.time()
-    t0 = time.perf_counter()
-    text = _ocr_window_top(hwnd)
-    ms = round((time.perf_counter() - t0) * 1000, 1)
+    hwnd = _user32.GetForegroundWindow() or (CUR_CTRL.get("dbg") or {}).get("hwnd")
+    dbg = {"how": "manual"}
+    _OCR_STATE["last"] = 0
+    text = _ocr_maybe(hwnd, dbg, True)
     if text:
         CUR_CTRL["text"] = text[-CTX_TAIL:]
-        CUR_CTRL["dbg"] = {"how": "OCR-manual", "hwnd": hwnd, "len": len(text), "ocr_ms": ms}
+        CUR_CTRL["src"] = "OCR"
+        CUR_CTRL["dbg"] = {"how": "OCR-manual", "hwnd": hwnd, "len": len(text)}
         CTX_VER += 1
-    return {"ok": bool(text), "ctx": CUR_CTRL.get("text", ""), "ocr_ms": ms}
+    return {"ok": bool(text), "ctx": CUR_CTRL.get("text", ""), "ocr_ms": dbg.get("ocr_ms", 0)}
 
 
 def _arr_items(arr):
@@ -443,28 +461,43 @@ def _uia_worker():
                     except Exception:
                         key = f"n{cls[:24]}"
                 text = ""
-                try:
-                    text = _read_text_uia(uia, mod, el, dbg)
-                except Exception:
-                    text = ""
-                dbg["len"] = len(text)
-                if text:
-                    CUR_CTRL["src"] = "UIA"
-                if not text:
-                    text = _wm_gettext(hwnd)
-                    if text:
-                        CUR_CTRL["src"] = "WM"
-                        dbg["how"] = dbg.get("how", "") + "+WM_GETTEXT"
-                if not text and hwnd:
-                    # UIA/WM_GETTEXT 都读不到(经常发生)→ 截图 OCR 兜底
-                    dbg["uia_failed"] = True
+                prio = IME_CFG.get("ctx_priority", "auto")
+                active = time.time() - _last_req_ts < 2
+                if prio in ("ocr_first", "ocr"):
+                    # OCR 优先/仅 OCR(用户配置):节流窗口内直接用上次识别结果
                     CUR_CTRL["ocr_busy"] = True
+                    OCR_HUD["state"] = "OCR 优先模式"
                     try:
-                        text = _ocr_maybe(hwnd, dbg, time.time() - _last_req_ts < 2)
+                        text = _ocr_maybe(hwnd, dbg, active)
                     finally:
                         CUR_CTRL["ocr_busy"] = False
                     if text:
                         CUR_CTRL["src"] = "OCR"
+                if not text and prio != "ocr":
+                    try:
+                        text = _read_text_uia(uia, mod, el, dbg)
+                    except Exception:
+                        text = ""
+                    dbg["len"] = len(text)
+                    if text:
+                        CUR_CTRL["src"] = "UIA"
+                    if not text:
+                        text = _wm_gettext(hwnd)
+                        if text:
+                            CUR_CTRL["src"] = "WM"
+                            dbg["how"] = dbg.get("how", "") + "+WM_GETTEXT"
+                    if not text and hwnd:
+                        # UIA/WM_GETTEXT 都读不到(经常发生)→ 截图 OCR 兜底
+                        dbg["uia_failed"] = True
+                        CUR_CTRL["ocr_busy"] = True
+                        try:
+                            text = _ocr_maybe(hwnd, dbg, active)
+                        finally:
+                            CUR_CTRL["ocr_busy"] = False
+                        if text:
+                            CUR_CTRL["src"] = "OCR"
+                if not text:
+                    OCR_HUD["state"] = f"待机({prio})"
                 text = (text or "")[-CTX_TAIL:]
                 dbg["tail"] = text[:30]
                 CUR_CTRL["dbg"] = dbg
@@ -639,6 +672,24 @@ def ime_debug():
     return CUR_CTRL
 
 
+@app.get("/api/ime/config")
+def ime_config_get():
+    return IME_CFG
+
+
+class ConfigReq(BaseModel):
+    ctx_priority: str = "auto"
+
+
+@app.post("/api/ime/config")
+def ime_config(req: ConfigReq):
+    """上下文获取优先级:auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅 OCR"""
+    if req.ctx_priority in ("auto", "ocr_first", "ocr"):
+        IME_CFG["ctx_priority"] = req.ctx_priority
+        IME["ver"] += 1
+    return IME_CFG
+
+
 class OverrideReq(BaseModel):
     override: str = ""
 
@@ -744,6 +795,38 @@ def _ime_bridge_worker():
         time.sleep(0.015)
 
 
+def _hud_worker():
+    """OCR 状态浮窗(置顶小窗):实时显示截屏/识别状态与最近识别内容。
+    tkinter 在后台线程运行,崩溃不影响引擎主链路。"""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+        root.title("AI 输入法 · OCR 监控")
+        root.attributes("-topmost", True)
+        root.geometry("460x170+40+40")
+        root.configure(bg="#1e1e1e")
+        st = tk.Label(root, text="待机", fg="#7ee787", bg="#1e1e1e",
+                      font=("Consolas", 11), anchor="w")
+        st.pack(fill="x", padx=10, pady=(8, 2))
+        tx = tk.Label(root, text="", fg="#c9d1d9", bg="#1e1e1e", wraplength=440,
+                      justify="left", anchor="nw", font=("Microsoft YaHei", 10))
+        tx.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        def tick():
+            s = OCR_HUD.get("state", "")
+            t = OCR_HUD.get("text", "")
+            st.config(text=s, fg=("#f0883e" if "中" in s else "#7ee787"))
+            tx.config(text=t or "(暂无识别内容)")
+            try:
+                root.after(300, tick)
+            except tk.TclError:
+                pass
+        tick()
+        root.mainloop()
+    except Exception as e:
+        print("[hud] 浮窗退出:", e, flush=True)
+
+
 def _warmup():
     """CUDA Graph 分桶预热:遍历常用形状组合建桶(ctx 8 的倍数 × 候选 4 的倍数,
     批=10 重排池),消除新桶首查 ~300ms 卡顿——final 几乎总能赶在 Lua 窗口内,
@@ -767,4 +850,5 @@ if __name__ == "__main__":
     threading.Thread(target=_uia_worker, daemon=True).start()
     threading.Thread(target=_ime_bridge_worker, daemon=True).start()
     threading.Thread(target=_warmup, daemon=True).start()
+    threading.Thread(target=_hud_worker, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
