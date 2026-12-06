@@ -32,19 +32,15 @@ local function translate(input, seg, env)
   if seg.start ~= 0 or seg._end ~= #input then return end
   if not input:match("^[a-z']+$") then return end
 
-  if cache.input == input and cache.cands then
-    for _, c in ipairs(cache.cands) do
-      yield(Candidate("ai", seg.start, seg._end, c.text, c.comment))
-    end
-    return
-  end
+  -- 不缓存候选(用户反馈:AI 完成后显示不更新)——每次都新鲜轮询,
+  -- 引擎同步路径典型 ~30ms,重复输入也能拿到最新 AI 结果
 
   -- 发起请求,并在有界窗口内轮询响应(本地文件读无阻塞风险)
-  -- 两阶段协议:S=base(词格解码,毫秒级先出)/S=final(LLM 重排完成替换)
-  -- 窗口内拿到 final 用 final;超时只有 base 也 yield 基线候选(单字/新桶不再空窗)
+  -- 协议:引擎同步优先(典型 ~30ms 一次写 final);慢路径才两阶段(base 先出)
+  -- final 常态远快于窗口,只在冷桶等极端场景等满窗口后显示基线候选
   write_file(BRIDGE .. "\\request.txt", input .. "\n")
   local cands, ms, xctx, stage_out = {}, nil, nil, nil
-  local deadline = os.clock() + 0.12
+  local deadline = os.clock() + 0.30
   while os.clock() < deadline do
     local resp = read_file(BRIDGE .. "\\response.txt")
     if resp and #resp > 0 then
@@ -81,9 +77,6 @@ local function translate(input, seg, env)
     end
     yield(Candidate("ai", seg.start, seg._end, c.text, comment))
   end
-  cache.input = input
-  cache.cands = cands
-  cache.ms = ms
 end
 
 -- 上屏回流:每次 commit 把文本追加到桥文件,引擎看门狗读增量并入前文滑窗

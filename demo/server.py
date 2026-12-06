@@ -168,6 +168,7 @@ CUR_CTRL = {"key": "", "label": "", "text": "", "ts": 0.0}  # 当前焦点控件
 CTX_VER = 0  # 控件上下文变化计数(进请求键,保证重排不取旧上下文)
 _last_req_ts = 0.0
 _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
+_last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -282,9 +283,9 @@ def _ocr_window_top(hwnd) -> str:
 
 
 def _ocr_maybe(hwnd, dbg: dict, active: bool) -> str:
-    """节流触发 OCR:活跃期 0.8s/次,空闲 3s/次(按识别耗时 ~100-400ms 定)"""
+    """节流触发 OCR:活跃期 0.5s/次,空闲 2s/次(单次识别 ~100-400ms)"""
     now = time.time()
-    interval = 0.8 if active else 3.0
+    interval = 0.5 if active else 2.0
     if now - _OCR_STATE["last"] < interval:
         return ""
     _OCR_STATE["last"] = now
@@ -294,6 +295,22 @@ def _ocr_maybe(hwnd, dbg: dict, active: bool) -> str:
     if text:
         dbg["how"] = (dbg.get("how", "") + "+OCR").lstrip("+")
     return text
+
+
+@app.post("/api/ime/ocr_now")
+def ime_ocr_now():
+    """手动立即截图识别(跳过节流):读不到控件时从 demo 点一下,马上更新上下文"""
+    global CTX_VER
+    hwnd = (CUR_CTRL.get("dbg") or {}).get("hwnd") or _user32.GetForegroundWindow()
+    _OCR_STATE["last"] = time.time()
+    t0 = time.perf_counter()
+    text = _ocr_window_top(hwnd)
+    ms = round((time.perf_counter() - t0) * 1000, 1)
+    if text:
+        CUR_CTRL["text"] = text[-CTX_TAIL:]
+        CUR_CTRL["dbg"] = {"how": "OCR-manual", "hwnd": hwnd, "len": len(text), "ocr_ms": ms}
+        CTX_VER += 1
+    return {"ok": bool(text), "ctx": CUR_CTRL.get("text", ""), "ocr_ms": ms}
 
 
 def _arr_items(arr):
@@ -417,6 +434,25 @@ def _uia_worker():
         time.sleep(0.04 if time.time() - _last_req_ts < 2 else 0.4)
 
 
+def _sh_variant(p: str):
+    """zh/ch/sh 作声母段、其余按完整音节贪心的混合切分(shme → ["sh","me"],
+    声母序列 "sm" → 什么;贪心切分会把 shme 切成 s/h/me 三段而查不到)"""
+    segs, i = [], 0
+    while i < len(p):
+        if p[i:i + 2] in ("zh", "ch", "sh"):
+            segs.append(p[i:i + 2])
+            i += 2
+        else:
+            matched = None
+            for ln in range(min(6, len(p) - i), 0, -1):
+                if p[i:i + ln] in _VALID_SYLS:
+                    matched = p[i:i + ln]
+                    break
+            segs.append(matched or p[i])
+            i += len(matched) if matched else 1
+    return segs
+
+
 def _ime_stage_decode(pinyin_raw: str):
     """阶段1:音节切分 + 词格解码(约 2ms,必有结果,含简拼段)。
     topk=20 支持翻页(每页 5 个 × 4 页,第一页 AI 排序);简拼段补充声母索引词。"""
@@ -425,21 +461,27 @@ def _ime_stage_decode(pinyin_raw: str):
     syls = segment_pinyin(pinyin)
     if not syls:
         return [], 0.0
-    baseline = DEC.decode(syls, topk=20)
-    seen = set(baseline)
+    beam = DEC.decode(syls, topk=20)
+    seen = set(beam)
+    pref = []  # 简拼变体词:输入含声母缩写 = 意图明确,前插进重排池(否则池 [:10] 取不到)
     # zh/ch/sh 双重歧义:贪心切分把 "sh" 当 she/shen 的声母;但 "sh" 也是
     # shehui(s+h) 的双声母简拼 → 补充全声母切分变体(beam + 声母索引池)
     if 2 <= len(pinyin) <= 6 and all(ch in "bpmfdtnlgkhjqxrzcsyw" for ch in pinyin):
         syls_alt = list(pinyin)
         if syls_alt != syls:
-            for w in DEC.decode(syls_alt, topk=10):
+            for w in DEC.initial_words(syls_alt, 8):
                 if w not in seen:
-                    baseline.append(w)
+                    pref.append(w)
                     seen.add(w)
-            for w in DEC.initial_words(syls_alt, 24):
+    # 变体 C:sh(en)+me 类混合缩写(shme→什么/shenhui),声母序列查补充池
+    if 3 <= len(pinyin) <= 8:
+        alt2 = _sh_variant(pinyin)
+        if len(alt2) <= 4 and alt2 != syls:
+            for w in DEC.initial_words(alt2, 8):
                 if w not in seen:
-                    baseline.append(w)
+                    pref.append(w)
                     seen.add(w)
+    baseline = pref[:6] + [w for w in beam if w not in pref[:6]]
     if any(len(s) == 1 for s in syls) and len(syls) <= 4:
         for w in DEC.initial_words(syls, 24):
             if w not in seen:
@@ -449,27 +491,35 @@ def _ime_stage_decode(pinyin_raw: str):
     return baseline, ms
 
 
-def _ime_stage_rerank(baseline, ctrl_text: str = ""):
+def _ime_stage_rerank(baseline, ctrl_text: str = "", lock_timeout: float = None):
     """阶段2:LLM 上下文重排。上下文 = 外部注入 或 焦点控件光标前文本(用户反馈:
     不使用上屏回流,避免错误输入污染)。排序策略:第一页(5 个)AI 排序是关键,
-    翻页内容用基线(词频)顺序,不做 AI 计算。"""
+    翻页内容用基线(词频)顺序,不做 AI 计算。
+    lock_timeout:等待 GPU 锁的超时(秒);拿不到锁返回 ok=False,调用方走异步路径。
+    返回 (结果, 纯计算耗时, 实际使用的前文, 是否完成)"""
     context = IME["override"] or ctrl_text
     IME["last_ctx"] = context
-    t0 = time.perf_counter()
-    final = list(baseline)
-    if baseline and context:
-        # 只重排基线前 10(batch 10 图桶常热,final 更快回到 Lua 窗口内);
-        # AI 从中选出第一页 5 个,翻页内容由基线序补齐
-        pool = baseline[:10]
-        with _ENGINE_LOCK:
-            scores = RR.score_batch(context, pool)
-        ranked = [c for _, c in sorted(zip(scores, pool), key=lambda x: -x[0])]
-        ai = ranked[:5]
-        final = (ai + [c for c in baseline if c not in ai])[:20]
+    if lock_timeout is None:
+        got = _ENGINE_LOCK.acquire()
     else:
+        got = _ENGINE_LOCK.acquire(timeout=lock_timeout)
+    if not got:
+        return None, 0.0, context, False
+    try:
+        t0 = time.perf_counter()
         final = list(baseline)[:20]
-    ms = round((time.perf_counter() - t0) * 1000, 1)
-    return final, ms, context
+        if baseline and context:
+            # 只重排基线前 10(batch 10 图桶常热,final 更快回到 Lua 窗口内);
+            # AI 从中选出第一页 5 个,翻页内容由基线序补齐
+            pool = baseline[:10]
+            scores = RR.score_batch(context, pool)
+            ranked = [c for _, c in sorted(zip(scores, pool), key=lambda x: -x[0])]
+            ai = ranked[:5]
+            final = (ai + [c for c in baseline if c not in ai])[:20]
+        ms = round((time.perf_counter() - t0) * 1000, 1)
+        return final, ms, context, True
+    finally:
+        _ENGINE_LOCK.release()
 
 
 def _ime_lines(cands, ai_n: int = 5):
@@ -496,7 +546,7 @@ def ime_translate(p: str):
     if not p.strip():
         return PlainTextResponse("MS\t0")
     baseline, ms1 = _ime_stage_decode(p)
-    final, ms2, ctx_used = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
+    final, ms2, ctx_used, _ok = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
     out = [f"{t}\t{n}" for t, n in _ime_lines(final, 5 if ctx_used else 0)]
@@ -557,7 +607,7 @@ for _f in (REQ_F, RESP_F, COMMIT_F):
 def _ime_bridge_worker():
     last_key = None
     commit_off = 0
-    global _last_req_ts, _latest_key
+    global _last_req_ts, _latest_key, _last_rerank_ms
     while True:
         try:
             # 上屏回流(增量读):文本已自然出现在焦点控件中,由 UIA 线程纳入上下文;
@@ -569,8 +619,9 @@ def _ime_bridge_worker():
                     commit_off = f.tell()
                 if data.strip():
                     IME["ver"] += 1
-            # 候选计算(请求/控件上下文/注入变化才算,只算最新);两阶段:基线先写,
-            # LLM 完成后替换——单字/新桶首查时 Lua 也能立即拿到基线候选
+            # 候选计算(请求/控件上下文/注入变化才算,只算最新)
+            # 同步优先:GPU 锁空闲时直接算完 final 一次写(典型 ~30ms,Lua 单轮拿到,
+            # 从根上消除"AI计算中"卡住);锁忙(预热/上一请求占 GPU)才退回两阶段异步
             if os.path.exists(REQ_F):
                 with open(REQ_F, "r", encoding="utf-8", errors="ignore") as f:
                     req = f.read().strip()
@@ -579,30 +630,42 @@ def _ime_bridge_worker():
                     baseline, ms1 = _ime_stage_decode(req)
                     ctrl_text = CUR_CTRL.get("text", "")
                     _last_req_ts = time.time()
-                    # 基线立即写(2ms,词频序注释 频·n,带当前上下文标 AI计算中);
-                    # LLM 重排放后台线程——看门狗永不被阻塞,新按键的基线总能在
-                    # Lua 窗口内到达(修复候选窗偶发消失);final 赶上则整体替换
-                    _write_bridge_resp(req, "base", ms1, baseline[:20],
-                                       ctrl_text[-30:], ai_n=0)
                     last_key = key
                     _latest_key = key
-
-                    def _finalize(req=req, baseline=baseline, ms1=ms1,
-                                  ctrl_text=ctrl_text, key=key):
-                        # 连打时跳过积压请求,只算最新——保证最后一键的 final
-                        # 及时算完(用户停止输入时,首选一定是 AI 排序结果)
-                        if key != _latest_key:
-                            return
-                        try:
-                            final, ms2, ctx_used = _ime_stage_rerank(baseline, ctrl_text)
+                    final = None
+                    if _last_rerank_ms <= 120:
+                        final, ms2, ctx_used, ok = _ime_stage_rerank(
+                            baseline, ctrl_text, lock_timeout=0.15)
+                        if ok:
+                            _last_rerank_ms = ms2
                             ms = round(ms1 + ms2, 1)
-                            _write_bridge_resp(req, "final", ms, final, ctx_used[-30:],
-                                               ai_n=5 if ctx_used else 0)
+                            _write_bridge_resp(req, "final", ms, final,
+                                               ctx_used[-30:], ai_n=5 if ctx_used else 0)
                             IME["last_ms"] = ms
-                        except Exception:
-                            pass
+                    if final is None:
+                        # 慢路径(锁忙/上次重排 >120ms):基线立即写,LLM 后台算完替换
+                        _write_bridge_resp(req, "base", ms1, baseline[:20],
+                                           ctrl_text[-30:], ai_n=0)
 
-                    threading.Thread(target=_finalize, daemon=True).start()
+                        def _finalize(req=req, baseline=baseline, ms1=ms1,
+                                      ctrl_text=ctrl_text, key=key):
+                            # 连打时跳过积压请求,只算最新——保证最后一键的 final
+                            # 及时算完(用户停止输入时,首选一定是 AI 排序结果)
+                            if key != _latest_key:
+                                return
+                            try:
+                                f2, ms2, ctx_used, ok = _ime_stage_rerank(baseline, ctrl_text)
+                                if ok:
+                                    _last_rerank_ms = min(ms2, 150)
+                                    ms = round(ms1 + ms2, 1)
+                                    _write_bridge_resp(req, "final", ms, f2,
+                                                       ctx_used[-30:],
+                                                       ai_n=5 if ctx_used else 0)
+                                    IME["last_ms"] = ms
+                            except Exception:
+                                pass
+
+                        threading.Thread(target=_finalize, daemon=True).start()
         except Exception:
             pass
         time.sleep(0.015)

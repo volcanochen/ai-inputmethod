@@ -126,6 +126,7 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
         <div class="opts">
           <button id="m3run">经 IME 通道查候选 ▶</button>
           <button class="ghost" id="m3commit">上屏首选(演示回流上报)</button>
+          <button class="ghost" id="m3ocr">📷 立即截图识别</button>
           <span class="spin" id="m3spin">⟳ …</span>
         </div>
         <label>当前焦点控件上下文(UIA 读取,光标前末 200 字)</label>
@@ -254,6 +255,11 @@ async function m3commit(){
 $('m3run').addEventListener('click',m3run);
 $('m3py').addEventListener('keydown',e=>{if(e.key==='Enter')m3run()});
 $('m3commit').addEventListener('click',m3commit);
+$('m3ocr').addEventListener('click',async()=>{
+  const c=await api('/api/ime/ocr_now',{});
+  m3refreshCtx();
+  $('m3ctx').textContent=c.ok?('OCR('+c.ocr_ms+'ms): '+c.ctx):'OCR 未识别到文本';
+});
 m3refreshCtx();
 </script>
 </body>
