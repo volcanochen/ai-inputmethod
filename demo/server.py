@@ -171,7 +171,30 @@ _last_req_ts = 0.0
 _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 _last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
 IME_CFG = {"ctx_priority": "auto"}  # 上下文优先级: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
+CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 OCR_HUD = {"state": "待机", "text": ""}  # OCR 状态浮窗内容(HUD 线程定时读)
+
+
+def _load_cfg():
+    """配置持久化:重启后保持用户设置(如 ctx_priority=ocr)"""
+    try:
+        import json
+        with open(CFG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in data.items():
+            if k in IME_CFG:
+                IME_CFG[k] = v
+    except Exception:
+        pass
+
+
+def _save_cfg():
+    try:
+        import json
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(IME_CFG, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -273,10 +296,17 @@ def _ocr_window_top(hwnd) -> str:
         _user32.ClientToScreen(hwnd, _c.byref(cpt))
         ox, oy = max(0, cpt.x - wr.left), max(0, cpt.y - wr.top)
         # 裁剪区:优先光标上方一行(GUITHREADINFO 光标屏幕坐标 → 窗口内坐标),
-        # 拿不到光标再退化到客户区顶部
+        # 拿不到光标(Chromium 系常见)退化为鼠标位置,再不行才用窗口顶部
         caret = _caret_rect()
         if caret:
             cx, cy = caret[0] - wr.left, caret[1] - wr.top
+        else:
+            cpt2 = wintypes.POINT()
+            if _user32.GetCursorPos(_c.byref(cpt2)):
+                cx, cy = cpt2.x - wr.left, cpt2.y - wr.top
+            else:
+                cx, cy = None, None
+        if cx is not None:
             ox = max(0, cx - 250)
             oy = max(0, cy - 270)
         cw = min(w - ox, 800)
@@ -683,9 +713,11 @@ class ConfigReq(BaseModel):
 
 @app.post("/api/ime/config")
 def ime_config(req: ConfigReq):
-    """上下文获取优先级:auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅 OCR"""
+    """上下文获取优先级:auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅 OCR。
+    设置持久化到 demo/config.json,重启保持。"""
     if req.ctx_priority in ("auto", "ocr_first", "ocr"):
         IME_CFG["ctx_priority"] = req.ctx_priority
+        _save_cfg()
         IME["ver"] += 1
     return IME_CFG
 
@@ -756,7 +788,7 @@ def _ime_bridge_worker():
                     final = None
                     if _last_rerank_ms <= 120:
                         final, ms2, ctx_used, ok = _ime_stage_rerank(
-                            baseline, ctrl_text, lock_timeout=0.15)
+                            baseline, ctrl_text, lock_timeout=0.25)
                         if ok:
                             _last_rerank_ms = ms2
                             ms = round(ms1 + ms2, 1)
@@ -847,6 +879,7 @@ def _warmup():
 
 
 if __name__ == "__main__":
+    _load_cfg()
     threading.Thread(target=_uia_worker, daemon=True).start()
     threading.Thread(target=_ime_bridge_worker, daemon=True).start()
     threading.Thread(target=_warmup, daemon=True).start()
