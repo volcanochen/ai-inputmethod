@@ -129,6 +129,12 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
           <option value="ocr_first">ocr_first — OCR 第一优先级(截屏优先)</option>
           <option value="ocr">ocr — 仅 OCR</option>
         </select>
+        <div class="row" style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+          <label style="margin:0"><input type="checkbox" id="m3ovl"> 截取区域画框预览</label>
+          <span>宽 <input type="number" id="m3ow" style="width:70px" min="200" max="2000" step="50"></span>
+          <span>高 <input type="number" id="m3oh" style="width:70px" min="100" max="1200" step="50"></span>
+          <button class="ghost" id="m3save" style="margin-left:auto">保存设置(持久化)</button>
+        </div>
         <div class="opts">
           <button id="m3run">经 IME 通道查候选 ▶</button>
           <button class="ghost" id="m3commit">上屏首选(演示回流上报)</button>
@@ -266,11 +272,23 @@ $('m3ocr').addEventListener('click',async()=>{
   m3refreshCtx();
   $('m3ctx').textContent=c.ok?('OCR('+c.ocr_ms+'ms): '+c.ctx):'OCR 未识别到文本';
 });
-$('m3prio').addEventListener('change',async e=>{
-  await api('/api/ime/config',{ctx_priority:e.target.value});
+$('m3prio').addEventListener('change',saveCfg);
+$('m3save').addEventListener('click',saveCfg);
+async function saveCfg(){
+  const c=await api('/api/ime/config',{
+    ctx_priority:$('m3prio').value,
+    ocr_overlay:$('m3ovl').checked?1:0,
+    ocr_w:+$('m3ow').value||800,
+    ocr_h:+$('m3oh').value||300
+  });
+  $('m3ctx').textContent='✓ 设置已保存并持久化: '+JSON.stringify(c);
   m3refreshCtx();
-});
-(async()=>{try{const c=await(await fetch('/api/ime/config')).json();$('m3prio').value=c.ctx_priority||'auto';}catch(e){}})();
+}
+(async()=>{try{const c=await(await fetch('/api/ime/config')).json();
+  $('m3prio').value=c.ctx_priority||'auto';
+  $('m3ovl').checked=!!c.ocr_overlay;
+  $('m3ow').value=c.ocr_w||800;$('m3oh').value=c.ocr_h||300;
+}catch(e){}})();
 m3refreshCtx();
 </script>
 </body>

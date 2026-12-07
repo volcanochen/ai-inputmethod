@@ -170,9 +170,11 @@ CTX_VER = 0  # 控件上下文变化计数(进请求键,保证重排不取旧上
 _last_req_ts = 0.0
 _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 _last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
-IME_CFG = {"ctx_priority": "auto"}  # 上下文优先级: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
+IME_CFG = {"ctx_priority": "auto", "ocr_overlay": 1, "ocr_w": 800, "ocr_h": 300}
+# ctx_priority: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
+# ocr_overlay: OCR 截取区域红框预览(1开/0关); ocr_w/ocr_h: 截取区域宽高(像素)
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-OCR_HUD = {"state": "待机", "text": ""}  # OCR 状态浮窗内容(HUD 线程定时读)
+OCR_HUD = {"state": "待机", "text": "", "region": None}  # HUD/红框浮窗内容(HUD 线程定时读)
 
 
 def _load_cfg():
@@ -280,6 +282,7 @@ def _ocr_window_top(hwnd) -> str:
         import ctypes as _c
         # 引擎自身窗口(HUD 浮窗)必无用户文本,跳过——否则会把自己的状态文本
         # 识别成上下文(实测发生过)
+        OCR_HUD["region"] = None
         _pid = wintypes.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, _c.byref(_pid))
         if _pid.value == os.getpid():
@@ -296,7 +299,8 @@ def _ocr_window_top(hwnd) -> str:
         _user32.ClientToScreen(hwnd, _c.byref(cpt))
         ox, oy = max(0, cpt.x - wr.left), max(0, cpt.y - wr.top)
         # 裁剪区:优先光标上方一行(GUITHREADINFO 光标屏幕坐标 → 窗口内坐标),
-        # 拿不到光标(Chromium 系常见)退化为鼠标位置,再不行才用窗口顶部
+        # 拿不到光标(Chromium 系常见)退化为鼠标位置,再不行才用窗口顶部;
+        # 区域大小可配置(ocr_w/ocr_h),并上报屏幕坐标供红框预览
         caret = _caret_rect()
         if caret:
             cx, cy = caret[0] - wr.left, caret[1] - wr.top
@@ -306,13 +310,16 @@ def _ocr_window_top(hwnd) -> str:
                 cx, cy = cpt2.x - wr.left, cpt2.y - wr.top
             else:
                 cx, cy = None, None
+        ow = int(IME_CFG.get("ocr_w", 800))
+        oh = int(IME_CFG.get("ocr_h", 300))
         if cx is not None:
-            ox = max(0, cx - 250)
-            oy = max(0, cy - 270)
-        cw = min(w - ox, 800)
-        ch = min(h - oy, 300)
+            ox = max(0, cx - ow // 2)
+            oy = max(0, cy - (oh - 30))
+        cw = min(w - ox, ow)
+        ch = min(h - oy, oh)
         if cw < 50 or ch < 30:
             return ""
+        OCR_HUD["region"] = [wr.left + ox, wr.top + oy, cw, ch]
         # PrintWindow 渲染整窗口为 BGRA
         hdc = _user32.GetDC(None)
         mem = _gdi32.CreateCompatibleDC(hdc)
@@ -709,14 +716,23 @@ def ime_config_get():
 
 class ConfigReq(BaseModel):
     ctx_priority: str = "auto"
+    ocr_overlay: int = 1
+    ocr_w: int = 800
+    ocr_h: int = 300
 
 
 @app.post("/api/ime/config")
 def ime_config(req: ConfigReq):
-    """上下文获取优先级:auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅 OCR。
-    设置持久化到 demo/config.json,重启保持。"""
+    """设置并持久化到 demo/config.json,重启保持:
+    ctx_priority=auto|ocr_first|ocr;ocr_overlay=1/0(区域红框);ocr_w/ocr_h=截取区域宽高"""
+    ok = False
     if req.ctx_priority in ("auto", "ocr_first", "ocr"):
         IME_CFG["ctx_priority"] = req.ctx_priority
+        ok = True
+    IME_CFG["ocr_overlay"] = 1 if req.ocr_overlay else 0
+    IME_CFG["ocr_w"] = max(200, min(2000, int(req.ocr_w)))
+    IME_CFG["ocr_h"] = max(100, min(1200, int(req.ocr_h)))
+    if ok:
         _save_cfg()
         IME["ver"] += 1
     return IME_CFG
@@ -844,11 +860,40 @@ def _hud_worker():
                       justify="left", anchor="nw", font=("Microsoft YaHei", 10))
         tx.pack(fill="both", expand=True, padx=10, pady=(0, 8))
 
+        # OCR 截取区域红框预览(空心矩形,白色作透明色,点击穿透由 overrideredirect 保证)
+        ov = tk.Toplevel(root)
+        ov.overrideredirect(True)
+        ov.attributes("-topmost", True)
+        ov.attributes("-transparentcolor", "white")
+        ovc = tk.Canvas(ov, bg="white", highlightthickness=0)
+        ovc.pack(fill="both", expand=True)
+        ovr = None
+
         def tick():
+            nonlocal ovr
             s = OCR_HUD.get("state", "")
             t = OCR_HUD.get("text", "")
             st.config(text=s, fg=("#f0883e" if "中" in s else "#7ee787"))
             tx.config(text=t or "(暂无识别内容)")
+            reg = OCR_HUD.get("region")
+            if IME_CFG.get("ocr_overlay") and reg:
+                x, y, w, h = reg
+                try:
+                    ov.geometry(f"{w}x{h}+{x}+{y}")
+                    if ovr is None:
+                        ovr = ovc.create_rectangle(1, 1, w - 2, h - 2,
+                                                   outline="#ff3b30", width=3)
+                    else:
+                        ovc.coords(ovr, 1, 1, w - 2, h - 2)
+                    ov.deiconify()
+                    ovc.update_idletasks()
+                except tk.TclError:
+                    pass
+            else:
+                try:
+                    ov.withdraw()
+                except tk.TclError:
+                    pass
             try:
                 root.after(300, tick)
             except tk.TclError:
