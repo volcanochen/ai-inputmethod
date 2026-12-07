@@ -170,6 +170,7 @@ CTX_VER = 0  # 控件上下文变化计数(进请求键,保证重排不取旧上
 _last_req_ts = 0.0
 _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 _last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
+IME_LOG = []  # 最近请求日志(诊断"无候选"问题:/api/ime/debug)
 IME_CFG = {"ctx_priority": "auto", "ocr_overlay": 1, "ocr_w": 800, "ocr_h": 300}
 # ctx_priority: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
 # ocr_overlay: OCR 截取区域红框预览(1开/0关); ocr_w/ocr_h: 截取区域宽高(像素)
@@ -585,7 +586,13 @@ def _ime_stage_decode(pinyin_raw: str):
     for pv in variants:
         if not pv:
             continue
-        for w in DEC.decode(segment_pinyin(pv), topk=20 if pv == pinyin else 10):
+        try:
+            pv_syls = segment_pinyin(pv)
+        except Exception:
+            pv_syls = []
+        if not pv_syls:
+            continue
+        for w in DEC.decode(pv_syls, topk=20 if pv == pinyin else 10):
             if w not in mseen:
                 merged.append(w)
                 mseen.add(w)
@@ -616,7 +623,21 @@ def _ime_stage_decode(pinyin_raw: str):
             if w not in seen:
                 baseline.append(w)
                 seen.add(w)
+    if not baseline and syls:
+        # 兜底(用户反馈:存在无候选输出情况):beam/变体全空时按声母序列取词,
+        # 仍空则放开长度限制取声母词,保证任何输入都有候选
+        for w in DEC.initial_words(syls, 24):
+            if w not in seen:
+                baseline.append(w)
+                seen.add(w)
+        if not baseline and len(syls) > 1:
+            for w in DEC.initial_words(syls[:1], 20):
+                if w not in seen:
+                    baseline.append(w)
+                    seen.add(w)
     ms = round((time.perf_counter() - t0) * 1000, 1)
+    IME_LOG.append({"ts": round(time.time(), 1), "p": pinyin,
+                    "n": len(baseline), "ms": ms})
     return baseline, ms
 
 
@@ -705,8 +726,9 @@ def ime_context():
 
 @app.get("/api/ime/debug")
 def ime_debug():
-    """UIA 读取诊断:当前焦点控件的 class/hwnd/命中的模式/文本长度"""
-    return CUR_CTRL
+    """诊断:焦点控件读取 + 最近请求日志(定位"无候选"情况)"""
+    return {"ctrl": CUR_CTRL, "cfg": IME_CFG, "log": list(IME_LOG)[-20:],
+            "last_ms": IME.get("last_ms"), "last_rerank_ms": _last_rerank_ms}
 
 
 @app.get("/api/ime/config")
@@ -859,6 +881,44 @@ def _hud_worker():
         tx = tk.Label(root, text="", fg="#c9d1d9", bg="#1e1e1e", wraplength=440,
                       justify="left", anchor="nw", font=("Microsoft YaHei", 10))
         tx.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        def open_settings():
+            """桌面设置窗(用户反馈:设置不应依赖 demo 网页)——保存即持久化"""
+            sw = tk.Toplevel(root)
+            sw.title("AI 输入法设置")
+            sw.attributes("-topmost", True)
+            sw.geometry("360x190+60+230")
+            sw.configure(bg="#1e1e1e")
+            tk.Label(sw, text="上下文优先级", fg="#c9d1d9", bg="#1e1e1e").pack(anchor="w", padx=12, pady=(8, 0))
+            prio = tk.StringVar(value=IME_CFG.get("ctx_priority", "auto"))
+            tk.OptionMenu(sw, prio, "auto", "ocr_first", "ocr").pack(fill="x", padx=12)
+            ovv = tk.BooleanVar(value=bool(IME_CFG.get("ocr_overlay", 1)))
+            tk.Checkbutton(sw, text="OCR 截取区域画框预览", variable=ovv,
+                           fg="#c9d1d9", bg="#1e1e1e", selectcolor="#333").pack(anchor="w", padx=12)
+            frm = tk.Frame(sw, bg="#1e1e1e")
+            frm.pack(fill="x", padx=12)
+            tk.Label(frm, text="宽", fg="#c9d1d9", bg="#1e1e1e").pack(side="left")
+            wv = tk.StringVar(value=str(IME_CFG.get("ocr_w", 800)))
+            tk.Spinbox(frm, from_=200, to=2000, increment=50, textvariable=wv,
+                       width=6).pack(side="left", padx=(2, 10))
+            tk.Label(frm, text="高", fg="#c9d1d9", bg="#1e1e1e").pack(side="left")
+            hv = tk.StringVar(value=str(IME_CFG.get("ocr_h", 300)))
+            tk.Spinbox(frm, from_=100, to=1200, increment=50, textvariable=hv,
+                       width=6).pack(side="left", padx=2)
+
+            def save():
+                IME_CFG["ctx_priority"] = prio.get()
+                IME_CFG["ocr_overlay"] = 1 if ovv.get() else 0
+                IME_CFG["ocr_w"] = max(200, min(2000, int(wv.get() or 800)))
+                IME_CFG["ocr_h"] = max(100, min(1200, int(hv.get() or 300)))
+                _save_cfg()
+                IME["ver"] += 1
+                st.config(text="✓ 已保存并持久化", fg="#7ee787")
+                sw.destroy()
+            tk.Button(sw, text="保存(持久化)", command=save).pack(pady=10)
+
+        tk.Button(root, text="⚙ 设置", command=open_settings,
+                  bg="#333", fg="#c9d1d9", relief="flat").pack(anchor="e", padx=10, pady=(0, 8))
 
         # OCR 截取区域红框预览(空心矩形,白色作透明色,点击穿透由 overrideredirect 保证)
         ov = tk.Toplevel(root)
