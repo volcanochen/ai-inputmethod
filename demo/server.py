@@ -172,12 +172,15 @@ _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 _last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
 IME_LOG = []  # 最近请求日志(诊断"无候选"问题:/api/ime/debug)
 _LAST_RESP = {}  # 最后一次桥响应缓存(同键重复请求时立即重写,见看门狗)
-IME_CFG = {"ctx_priority": "auto", "ocr_auto": 0, "ocr_overlay": 1, "ocr_w": 800, "ocr_h": 300}
+IME_CFG = {"ctx_priority": "auto", "sort_ai": 1, "sort_freq": 1, "ocr_auto": 0,
+           "ocr_overlay": 1, "ocr_w": 800, "ocr_h": 300}
 # ctx_priority: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
+# sort_ai/sort_freq: 候选排序自由组合(AI 上下文排序 / 词频排序;都勾=AI前5+词频补齐)
 # ocr_auto: 自动截屏识别上下文(1开/0关;0=默认仅手动:Win+` 热键或 demo 立即识别)
 # ocr_overlay: OCR 截取区域红框预览(1开/0关); ocr_w/ocr_h: 截取区域宽高(像素)
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 OCR_HUD = {"state": "待机", "text": "", "region": None}  # HUD/红框浮窗内容(HUD 线程定时读)
+_LAST_SORT = {"freq": [], "final": [], "moves": ""}  # 最近排序对比:词频序/final序/AI位置调整
 
 
 def _load_cfg():
@@ -729,14 +732,34 @@ def _ime_stage_rerank(baseline, ctrl_text: str = "", lock_timeout: float = None)
     try:
         t0 = time.perf_counter()
         final = list(baseline)[:20]
-        if baseline and context:
-            # 只重排基线前 10(batch 10 图桶常热,final 更快回到 Lua 窗口内);
-            # AI 从中选出第一页 5 个,翻页内容由基线序补齐
-            pool = baseline[:10]
+        sort_ai = bool(IME_CFG.get("sort_ai", 1))
+        sort_freq = bool(IME_CFG.get("sort_freq", 1))
+        _LAST_SORT["moves"] = ""
+        if baseline and context and sort_ai:
+            # 排序自由组合(用户配置):AI+频率=AI 选第一页 5 个+词频序补齐(默认);
+            # 只勾 AI=全池按 AI 分数序;只勾频率/都不勾=词频基线序,不调 LLM
+            pool = baseline[:(10 if sort_freq else 20)]
             scores = RR.score_batch(context, pool)
             ranked = [c for _, c in sorted(zip(scores, pool), key=lambda x: -x[0])]
-            ai = ranked[:5]
-            final = (ai + [c for c in baseline if c not in ai])[:20]
+            if sort_freq:
+                ai = ranked[:5]
+                final = (ai + [c for c in baseline if c not in ai])[:20]
+            else:
+                final = ranked[:20]
+            # 对比:AI 相对词频序移动了哪些候选(↑提前/↓推后,含移动位数)
+            _LAST_SORT["freq"] = list(baseline)[:20]
+            _LAST_SORT["final"] = list(final)
+            fpos = {c: i for i, c in enumerate(final)}
+            mv = []
+            for i, c in enumerate(_LAST_SORT["freq"]):
+                if c in fpos and fpos[c] != i:
+                    d = fpos[c] - i
+                    mv.append(f"{c}{'↑' if d < 0 else '↓'}{abs(d)}")
+            _LAST_SORT["moves"] = "、".join(mv[:8])
+        else:
+            _LAST_SORT["freq"] = final
+            _LAST_SORT["final"] = final
+            _LAST_SORT["moves"] = ""
         ms = round((time.perf_counter() - t0) * 1000, 1)
         return final, ms, context, True
     finally:
@@ -748,8 +771,10 @@ def _ime_lines(cands, ai_n: int = 5):
     return [(c, ("AI·" if i < ai_n else "频·") + str(i + 1)) for i, c in enumerate(cands)]
 
 
-def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", ai_n: int = 5):
-    """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + C= 候选行。
+def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", ai_n: int = 5,
+                       moves: str = ""):
+    """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + C= 候选行 + M= AI 排序
+    相对词频序的位置调整(Lua 只按前缀解析 C=/X=/MS=/S=,未知行安全忽略)。
     base 阶段 ai_n=0(纯词频,注释 频·n)且带 X= 当前上下文(注释标 AI计算中)。
     Lua 轮询是密集自旋,os.replace 会撞上对方打开读(Windows 句柄互斥)——
     重试 ~50ms,成功则缓存到 _LAST_RESP(同键重复请求时立即重写)。"""
@@ -758,6 +783,8 @@ def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", a
     data = f"p={req}\nMS={ms}\nS={stage}\n"
     if xctx:
         data += f"X={xctx}\n"
+    if moves:
+        data += f"M={moves}\n"
     for t, n in _ime_lines(cands, ai_n):
         data += f"C={t}\t{n}\n"
     for _ in range(10):
@@ -766,7 +793,8 @@ def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", a
                 f.write(data)
             os.replace(tmp, RESP_F)
             _LAST_RESP = {"p": req, "stage": stage, "ms": ms,
-                          "cands": list(cands), "xctx": xctx, "ai_n": ai_n}
+                          "cands": list(cands), "xctx": xctx, "ai_n": ai_n,
+                          "moves": moves}
             return True
         except OSError:
             time.sleep(0.005)
@@ -782,10 +810,14 @@ def ime_translate(p: str):
     final, ms2, ctx_used, _ok = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
-    out = [f"{t}\t{n}" for t, n in _ime_lines(final, 5 if ctx_used else 0)]
+    out = [f"{t}\t{n}" for t, n in _ime_lines(
+        final, (5 if IME_CFG.get("sort_freq", 1) else 20)
+        if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0)]
     xtag = _ctx_tag(ctx_used, CUR_CTRL.get("src", ""))
     if xtag:
         out.append(f"X={xtag}")
+    if _LAST_SORT.get("moves"):
+        out.append(f"M={_LAST_SORT['moves']}")
     out.append(f"MS\t{ms}")
     return PlainTextResponse("\n".join(out))
 
@@ -812,7 +844,7 @@ def ime_debug():
     """诊断:焦点控件读取 + 最近请求日志(定位"无候选"情况)"""
     return {"ctrl": CUR_CTRL, "cfg": IME_CFG, "log": list(IME_LOG)[-20:],
             "last_ms": IME.get("last_ms"), "last_rerank_ms": _last_rerank_ms,
-            "hotkey": _HK_STATE}
+            "hotkey": _HK_STATE, "sort": _LAST_SORT}
 
 
 @app.get("/api/ime/config")
@@ -822,6 +854,8 @@ def ime_config_get():
 
 class ConfigReq(BaseModel):
     ctx_priority: str = "auto"
+    sort_ai: int = 1
+    sort_freq: int = 1
     ocr_auto: int = 0
     ocr_overlay: int = 1
     ocr_w: int = 800
@@ -831,12 +865,14 @@ class ConfigReq(BaseModel):
 @app.post("/api/ime/config")
 def ime_config(req: ConfigReq):
     """设置并持久化到 demo/config.json,重启保持:
-    ctx_priority=auto|ocr_first|ocr;ocr_auto=1/0(自动截屏识别,默认0仅手动);
-    ocr_overlay=1/0(区域红框);ocr_w/ocr_h=截取区域宽高"""
+    ctx_priority=auto|ocr_first|ocr;sort_ai/sort_freq=1/0(排序自由组合);
+    ocr_auto=1/0(自动截屏识别,默认0仅手动);ocr_overlay=1/0(区域红框);ocr_w/ocr_h=截取区域宽高"""
     ok = False
     if req.ctx_priority in ("auto", "ocr_first", "ocr"):
         IME_CFG["ctx_priority"] = req.ctx_priority
         ok = True
+    IME_CFG["sort_ai"] = 1 if req.sort_ai else 0
+    IME_CFG["sort_freq"] = 1 if req.sort_freq else 0
     IME_CFG["ocr_auto"] = 1 if req.ocr_auto else 0
     IME_CFG["ocr_overlay"] = 1 if req.ocr_overlay else 0
     IME_CFG["ocr_w"] = max(200, min(2000, int(req.ocr_w)))
@@ -909,7 +945,7 @@ def _ime_bridge_worker():
                     # 响应,Lua 匹配不到自己的 p,等满窗口超时 → 无候选空窗
                     _write_bridge_resp(req, _LAST_RESP["stage"], _LAST_RESP["ms"],
                                        _LAST_RESP["cands"], _LAST_RESP["xctx"],
-                                       _LAST_RESP["ai_n"])
+                                       _LAST_RESP["ai_n"], _LAST_RESP.get("moves", ""))
                 elif req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
                     ctrl_text = CUR_CTRL.get("text", "")
@@ -929,7 +965,9 @@ def _ime_bridge_worker():
                             ms = round(ms1 + ms2, 1)
                             _write_bridge_resp(req, "final", ms, final,
                                                _ctx_tag(ctx_used, ctrl_src),
-                                               ai_n=5 if ctx_used else 0)
+                                               ai_n=(5 if IME_CFG.get("sort_freq", 1) else 20)
+                                               if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
+                                               moves=_LAST_SORT.get("moves", ""))
                             IME["last_ms"] = ms
                     if final is None:
                         # 慢路径(锁忙/上次重排 >120ms):基线立即写,LLM 后台算完替换
@@ -951,7 +989,9 @@ def _ime_bridge_worker():
                                     ms = round(ms1 + ms2, 1)
                                     _write_bridge_resp(req, "final", ms, f2,
                                                        _ctx_tag(ctx_used, ctrl_src),
-                                                       ai_n=5 if ctx_used else 0)
+                                                       ai_n=(5 if IME_CFG.get("sort_freq", 1) else 20)
+                                                       if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
+                                                       moves=_LAST_SORT.get("moves", ""))
                                     IME["last_ms"] = ms
                             except Exception:
                                 pass
@@ -977,18 +1017,24 @@ def _hud_worker():
         st.pack(fill="x", padx=10, pady=(8, 2))
         tx = tk.Label(root, text="", fg="#c9d1d9", bg="#1e1e1e", wraplength=440,
                       justify="left", anchor="nw", font=("Microsoft YaHei", 10))
-        tx.pack(fill="both", expand=True, padx=10, pady=(0, 8))
 
         def open_settings():
             """桌面设置窗(用户反馈:设置不应依赖 demo 网页)——保存即持久化"""
             sw = tk.Toplevel(root)
             sw.title("AI 输入法设置")
             sw.attributes("-topmost", True)
-            sw.geometry("360x230+60+230")
+            sw.geometry("360x330+60+230")
             sw.configure(bg="#1e1e1e")
             tk.Label(sw, text="上下文优先级", fg="#c9d1d9", bg="#1e1e1e").pack(anchor="w", padx=12, pady=(8, 0))
             prio = tk.StringVar(value=IME_CFG.get("ctx_priority", "auto"))
             tk.OptionMenu(sw, prio, "auto", "ocr_first", "ocr").pack(fill="x", padx=12)
+            tk.Label(sw, text="候选排序(可自由组合)", fg="#c9d1d9", bg="#1e1e1e").pack(anchor="w", padx=12, pady=(6, 0))
+            sav = tk.BooleanVar(value=bool(IME_CFG.get("sort_ai", 1)))
+            tk.Checkbutton(sw, text="AI 上下文排序(LLM)", variable=sav,
+                           fg="#c9d1d9", bg="#1e1e1e", selectcolor="#333").pack(anchor="w", padx=12)
+            sfv = tk.BooleanVar(value=bool(IME_CFG.get("sort_freq", 1)))
+            tk.Checkbutton(sw, text="词频排序", variable=sfv,
+                           fg="#c9d1d9", bg="#1e1e1e", selectcolor="#333").pack(anchor="w", padx=12)
             auv = tk.BooleanVar(value=bool(IME_CFG.get("ocr_auto", 0)))
             tk.Checkbutton(sw, text="自动识别屏幕上下文(关闭=仅手动 Win+`)",
                            variable=auv, fg="#c9d1d9", bg="#1e1e1e",
@@ -1009,6 +1055,8 @@ def _hud_worker():
 
             def save():
                 IME_CFG["ctx_priority"] = prio.get()
+                IME_CFG["sort_ai"] = 1 if sav.get() else 0
+                IME_CFG["sort_freq"] = 1 if sfv.get() else 0
                 IME_CFG["ocr_auto"] = 1 if auv.get() else 0
                 IME_CFG["ocr_overlay"] = 1 if ovv.get() else 0
                 IME_CFG["ocr_w"] = max(200, min(2000, int(wv.get() or 800)))
@@ -1019,8 +1067,12 @@ def _hud_worker():
                 sw.destroy()
             tk.Button(sw, text="保存(持久化)", command=save).pack(pady=10)
 
+        # ⚙ 按钮先占底部,OCR 文本标签后扩展——此前按钮排在扩展控件之后,
+        # 窗口小时被挤出可视区(用户反馈"设置按钮不见了")
         tk.Button(root, text="⚙ 设置", command=open_settings,
-                  bg="#333", fg="#c9d1d9", relief="flat").pack(anchor="e", padx=10, pady=(0, 8))
+                  bg="#333", fg="#c9d1d9", relief="flat").pack(
+            side="bottom", anchor="e", padx=10, pady=(0, 8))
+        tx.pack(fill="both", expand=True, padx=10, pady=(0, 8))
 
         # OCR 截取区域红框预览(空心矩形,白色作透明色,点击穿透由 overrideredirect 保证)
         ov = tk.Toplevel(root)

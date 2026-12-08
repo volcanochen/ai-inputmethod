@@ -130,6 +130,8 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
           <option value="ocr">ocr — 仅 OCR</option>
         </select>
         <div class="row" style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+          <label style="margin:0"><input type="checkbox" id="m3ai"> AI 排序</label>
+          <label style="margin:0"><input type="checkbox" id="m3freq"> 频率排序</label>
           <label style="margin:0"><input type="checkbox" id="m3auto"> 自动识别屏幕(关=仅手动)</label>
           <label style="margin:0"><input type="checkbox" id="m3ovl"> 截取区域画框预览</label>
           <span>宽 <input type="number" id="m3ow" style="width:70px" min="200" max="2000" step="50"></span>
@@ -148,6 +150,8 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
       <div>
         <label>输入法候选窗(与打字时实际显示一致)</label>
         <div class="out" id="m3cands" style="padding:10px 14px">(点左侧按钮查询)</div>
+        <label>AI vs 频率排序对比(AI 相对词频序调整了哪些候选的位置)</label>
+        <div class="out" id="m3moves" style="padding:8px 12px;font-size:13px;min-height:34px">(未查询)</div>
       </div>
     </div>
   </div>
@@ -249,11 +253,13 @@ async function m3run(){
     const r=await fetch('/api/ime/translate?p='+encodeURIComponent(p));
     const txt=await r.text();
     let ms='',xctx='';
-    m3top=txt.split(/\r?\n/).filter(l=>l&&!l.startsWith('MS\t')&&!l.startsWith('X=')).map(l=>{
+    m3top=txt.split(/\r?\n/).filter(l=>l&&!l.startsWith('MS\t')&&!l.startsWith('X=')&&!l.startsWith('M=')).map(l=>{
       const i=l.indexOf('\t');return i<0?l:l.slice(0,i);
     });
     const m=txt.match(/MS\t(\S+)/);if(m)ms=m[1];
     const x=txt.match(/X=([^\r\n]+)/);if(x)xctx=x[1];
+    const mv=txt.match(/^M=([^\r\n]+)/m);
+    $('m3moves').textContent=mv?('AI 调整: '+mv[1]):'AI 未改变词频序(或 AI 排序未启用/无前文)';
     $('m3cands').innerHTML=(xctx?'<div class="note" style="margin:0 0 6px">本次重排使用前文:'+esc(xctx)+'</div>':'')
       +m3top.map((c,i)=>'<div class="cand-line'+(i===0?' best':'')+'"><span class="rk">'+(i+1)+'</span><span class="cand">'+esc(c)+'</span>'+(i===0?'<span class="sc">⚡'+ms+'ms</span>':'')+'</div>').join('');
   }catch(e){$('m3cands').textContent='请求失败:'+e.message}
@@ -278,6 +284,8 @@ $('m3save').addEventListener('click',saveCfg);
 async function saveCfg(){
   const c=await api('/api/ime/config',{
     ctx_priority:$('m3prio').value,
+    sort_ai:$('m3ai').checked?1:0,
+    sort_freq:$('m3freq').checked?1:0,
     ocr_auto:$('m3auto').checked?1:0,
     ocr_overlay:$('m3ovl').checked?1:0,
     ocr_w:+$('m3ow').value||800,
@@ -288,6 +296,8 @@ async function saveCfg(){
 }
 (async()=>{try{const c=await(await fetch('/api/ime/config')).json();
   $('m3prio').value=c.ctx_priority||'auto';
+  $('m3ai').checked=c.sort_ai!==0;
+  $('m3freq').checked=c.sort_freq!==0;
   $('m3auto').checked=!!c.ocr_auto;
   $('m3ovl').checked=!!c.ocr_overlay;
   $('m3ow').value=c.ocr_w||800;$('m3oh').value=c.ocr_h||300;
