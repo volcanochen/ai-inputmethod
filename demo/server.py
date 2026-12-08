@@ -172,8 +172,9 @@ _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 _last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
 IME_LOG = []  # 最近请求日志(诊断"无候选"问题:/api/ime/debug)
 _LAST_RESP = {}  # 最后一次桥响应缓存(同键重复请求时立即重写,见看门狗)
-IME_CFG = {"ctx_priority": "auto", "ocr_overlay": 1, "ocr_w": 800, "ocr_h": 300}
+IME_CFG = {"ctx_priority": "auto", "ocr_auto": 0, "ocr_overlay": 1, "ocr_w": 800, "ocr_h": 300}
 # ctx_priority: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
+# ocr_auto: 自动截屏识别上下文(1开/0关;0=默认仅手动:Win+` 热键或 demo 立即识别)
 # ocr_overlay: OCR 截取区域红框预览(1开/0关); ocr_w/ocr_h: 截取区域宽高(像素)
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 OCR_HUD = {"state": "待机", "text": "", "region": None}  # HUD/红框浮窗内容(HUD 线程定时读)
@@ -429,11 +430,15 @@ def _ocr_window_top(hwnd, full: bool = False) -> str:
         return ""
 
 
-def _ocr_maybe(hwnd, dbg: dict, active: bool) -> str:
+def _ocr_maybe(hwnd, dbg: dict, active: bool, manual: bool = False) -> str:
     """节流触发 OCR:活跃期 0.5s/次,空闲 2s/次(单次识别 ~100-400ms)。
     节流窗口内返回上次识别结果(ocr_first 模式下当作实时上下文用)。
+    ocr_auto=0(默认)时仅手动触发(热键/ocr_now),自动路径只回放上次结果。
     状态同步到 OCR_HUD 浮窗。"""
     now = time.time()
+    if not manual and not IME_CFG.get("ocr_auto", 0):
+        OCR_HUD["state"] = "手动模式(按 Win+` 截取上下文)"
+        return _OCR_STATE.get("last_text", "")
     interval = 0.8 if active else 2.5  # 打字卡顿反馈:活跃期放宽,OCR 让路打字
     if now - _OCR_STATE["last"] < interval:
         return _OCR_STATE.get("last_text", "")
@@ -461,7 +466,7 @@ def ime_ocr_now():
     hwnd = _user32.GetForegroundWindow() or (CUR_CTRL.get("dbg") or {}).get("hwnd")
     dbg = {"how": "manual"}
     _OCR_STATE["last"] = 0
-    text = _ocr_maybe(hwnd, dbg, True)
+    text = _ocr_maybe(hwnd, dbg, True, manual=True)
     if text:
         CUR_CTRL["text"] = text[-CTX_TAIL:]
         CUR_CTRL["src"] = "OCR"
@@ -817,6 +822,7 @@ def ime_config_get():
 
 class ConfigReq(BaseModel):
     ctx_priority: str = "auto"
+    ocr_auto: int = 0
     ocr_overlay: int = 1
     ocr_w: int = 800
     ocr_h: int = 300
@@ -825,11 +831,13 @@ class ConfigReq(BaseModel):
 @app.post("/api/ime/config")
 def ime_config(req: ConfigReq):
     """设置并持久化到 demo/config.json,重启保持:
-    ctx_priority=auto|ocr_first|ocr;ocr_overlay=1/0(区域红框);ocr_w/ocr_h=截取区域宽高"""
+    ctx_priority=auto|ocr_first|ocr;ocr_auto=1/0(自动截屏识别,默认0仅手动);
+    ocr_overlay=1/0(区域红框);ocr_w/ocr_h=截取区域宽高"""
     ok = False
     if req.ctx_priority in ("auto", "ocr_first", "ocr"):
         IME_CFG["ctx_priority"] = req.ctx_priority
         ok = True
+    IME_CFG["ocr_auto"] = 1 if req.ocr_auto else 0
     IME_CFG["ocr_overlay"] = 1 if req.ocr_overlay else 0
     IME_CFG["ocr_w"] = max(200, min(2000, int(req.ocr_w)))
     IME_CFG["ocr_h"] = max(100, min(1200, int(req.ocr_h)))
@@ -976,11 +984,15 @@ def _hud_worker():
             sw = tk.Toplevel(root)
             sw.title("AI 输入法设置")
             sw.attributes("-topmost", True)
-            sw.geometry("360x190+60+230")
+            sw.geometry("360x230+60+230")
             sw.configure(bg="#1e1e1e")
             tk.Label(sw, text="上下文优先级", fg="#c9d1d9", bg="#1e1e1e").pack(anchor="w", padx=12, pady=(8, 0))
             prio = tk.StringVar(value=IME_CFG.get("ctx_priority", "auto"))
             tk.OptionMenu(sw, prio, "auto", "ocr_first", "ocr").pack(fill="x", padx=12)
+            auv = tk.BooleanVar(value=bool(IME_CFG.get("ocr_auto", 0)))
+            tk.Checkbutton(sw, text="自动识别屏幕上下文(关闭=仅手动 Win+`)",
+                           variable=auv, fg="#c9d1d9", bg="#1e1e1e",
+                           selectcolor="#333").pack(anchor="w", padx=12)
             ovv = tk.BooleanVar(value=bool(IME_CFG.get("ocr_overlay", 1)))
             tk.Checkbutton(sw, text="OCR 截取区域画框预览", variable=ovv,
                            fg="#c9d1d9", bg="#1e1e1e", selectcolor="#333").pack(anchor="w", padx=12)
@@ -997,6 +1009,7 @@ def _hud_worker():
 
             def save():
                 IME_CFG["ctx_priority"] = prio.get()
+                IME_CFG["ocr_auto"] = 1 if auv.get() else 0
                 IME_CFG["ocr_overlay"] = 1 if ovv.get() else 0
                 IME_CFG["ocr_w"] = max(200, min(2000, int(wv.get() or 800)))
                 IME_CFG["ocr_h"] = max(100, min(1200, int(hv.get() or 300)))

@@ -130,6 +130,7 @@ button.ghost:hover{color:var(--text);border-color:var(--accent)}
           <option value="ocr">ocr — 仅 OCR</option>
         </select>
         <div class="row" style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+          <label style="margin:0"><input type="checkbox" id="m3auto"> 自动识别屏幕(关=仅手动)</label>
           <label style="margin:0"><input type="checkbox" id="m3ovl"> 截取区域画框预览</label>
           <span>宽 <input type="number" id="m3ow" style="width:70px" min="200" max="2000" step="50"></span>
           <span>高 <input type="number" id="m3oh" style="width:70px" min="100" max="1200" step="50"></span>
@@ -277,6 +278,7 @@ $('m3save').addEventListener('click',saveCfg);
 async function saveCfg(){
   const c=await api('/api/ime/config',{
     ctx_priority:$('m3prio').value,
+    ocr_auto:$('m3auto').checked?1:0,
     ocr_overlay:$('m3ovl').checked?1:0,
     ocr_w:+$('m3ow').value||800,
     ocr_h:+$('m3oh').value||300
@@ -286,6 +288,7 @@ async function saveCfg(){
 }
 (async()=>{try{const c=await(await fetch('/api/ime/config')).json();
   $('m3prio').value=c.ctx_priority||'auto';
+  $('m3auto').checked=!!c.ocr_auto;
   $('m3ovl').checked=!!c.ocr_overlay;
   $('m3ow').value=c.ocr_w||800;$('m3oh').value=c.ocr_h||300;
 }catch(e){}})();
