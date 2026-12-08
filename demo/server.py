@@ -171,6 +171,7 @@ _last_req_ts = 0.0
 _latest_key = ""  # 最新请求键(finalize 跳过积压,只算最新)
 _last_rerank_ms = 0.0  # 上次重排纯计算耗时(>120ms 时看门狗退回两阶段异步)
 IME_LOG = []  # 最近请求日志(诊断"无候选"问题:/api/ime/debug)
+_LAST_RESP = {}  # 最后一次桥响应缓存(同键重复请求时立即重写,见看门狗)
 IME_CFG = {"ctx_priority": "auto", "ocr_overlay": 1, "ocr_w": 800, "ocr_h": 300}
 # ctx_priority: auto=UIA→WM→OCR / ocr_first=OCR 优先 / ocr=仅OCR
 # ocr_overlay: OCR 截取区域红框预览(1开/0关); ocr_w/ocr_h: 截取区域宽高(像素)
@@ -722,15 +723,27 @@ def _ime_lines(cands, ai_n: int = 5):
 
 def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", ai_n: int = 5):
     """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + C= 候选行。
-    base 阶段 ai_n=0(纯词频,注释 频·n)且带 X= 当前上下文(注释标 AI计算中)。"""
+    base 阶段 ai_n=0(纯词频,注释 频·n)且带 X= 当前上下文(注释标 AI计算中)。
+    Lua 轮询是密集自旋,os.replace 会撞上对方打开读(Windows 句柄互斥)——
+    重试 ~50ms,成功则缓存到 _LAST_RESP(同键重复请求时立即重写)。"""
+    global _LAST_RESP
     tmp = RESP_F + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(f"p={req}\nMS={ms}\nS={stage}\n")
-        if xctx:
-            f.write(f"X={xctx}\n")
-        for t, n in _ime_lines(cands, ai_n):
-            f.write(f"C={t}\t{n}\n")
-    os.replace(tmp, RESP_F)
+    data = f"p={req}\nMS={ms}\nS={stage}\n"
+    if xctx:
+        data += f"X={xctx}\n"
+    for t, n in _ime_lines(cands, ai_n):
+        data += f"C={t}\t{n}\n"
+    for _ in range(10):
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, RESP_F)
+            _LAST_RESP = {"p": req, "stage": stage, "ms": ms,
+                          "cands": list(cands), "xctx": xctx, "ai_n": ai_n}
+            return True
+        except OSError:
+            time.sleep(0.005)
+    return False
 
 
 @app.get("/api/ime/translate")
@@ -859,7 +872,14 @@ def _ime_bridge_worker():
                 with open(REQ_F, "r", encoding="utf-8", errors="ignore") as f:
                     req = f.read().strip()
                 key = f"{req}|{IME['ver']}|{CTX_VER}|{IME['override'] or ''}"
-                if req and key != last_key:
+                if req and key == last_key and _LAST_RESP.get("p") == req:
+                    # 同键重复请求(用户删字重打/Rime 重发):看门狗跳过重算,
+                    # 但必须立即重写缓存响应——否则 response 里是别的输入的旧
+                    # 响应,Lua 匹配不到自己的 p,等满窗口超时 → 无候选空窗
+                    _write_bridge_resp(req, _LAST_RESP["stage"], _LAST_RESP["ms"],
+                                       _LAST_RESP["cands"], _LAST_RESP["xctx"],
+                                       _LAST_RESP["ai_n"])
+                elif req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
                     ctrl_text = CUR_CTRL.get("text", "")
                     ctrl_src = CUR_CTRL.get("src", "")
