@@ -1079,25 +1079,59 @@ _HK_STATE = {"win_bt": "初始化中", "ctrl_alt_o": "初始化中"}  # 热键�
 _HK_PROC = None  # 钩子回调引用(防 GC 回收)
 _hk_win_evt = threading.Event()
 _hk_last_ts = 0.0
-_hk_pending_winup = False  # Win+` 触发后吃掉 Win 弹起,防止弹出开始菜单
+_hk_pending_ts = 0.0  # Win+` 触发时刻(2s 内的 Win 弹起做放行+干扰处理,防开始菜单)
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_void_p)]
+
+
+class _INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT)]
+
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+
+_user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+
+
+def _inject_dummy_key():
+    """注入一次无害的 Ctrl 按下/抬起:打断'单独按了 Win'的判定,Win 弹起后
+    不会弹开始菜单;真实 Win 弹起随后正常放行(修复 Win 卡在 down)。"""
+    inp = (_INPUT * 2)()
+    inp[0].type = 1  # INPUT_KEYBOARD
+    inp[0].ki.wVk = 0xA2  # VK_LCONTROL
+    inp[1].type = 1
+    inp[1].ki.wVk = 0xA2
+    inp[1].ki.dwFlags = 2  # KEYEVENTF_KEYUP
+    _user32.SendInput(2, inp, ctypes.sizeof(_INPUT))
 
 
 def _ll_keyboard_proc(nCode, wParam, lParam):
-    """WH_KEYBOARD_LL 回调:Win+`(VK_OEM_3 且 Win 按住)→ 置事件并吃掉按键。
+    """WH_KEYBOARD_LL 回调:Win+`(VK_OEM_3 且 Win 按住)→ 置事件并吃掉 ` 按下;
+    Win 弹起放行(键盘状态恢复,修复 Win 卡 down),放行前注入干扰键防开始菜单。
     钩子回调必须秒回,实际截屏由 _hotkey_win_worker 执行。"""
-    global _hk_pending_winup
     try:
         if nCode == 0:
             kb = lParam.contents
+            if kb.flags & 0x10:  # LLKHF_INJECTED:自己注入的事件直接放行
+                return _user32.CallNextHookEx(None, nCode, wParam, lParam)
             if wParam in (0x0100, 0x0104) and kb.vkCode == 0xC0:  # KEYDOWN + `
                 if (_user32.GetAsyncKeyState(0x5B) & 0x8000) or \
                         (_user32.GetAsyncKeyState(0x5C) & 0x8000):
-                    _hk_pending_winup = True
+                    global _hk_pending_ts
+                    _hk_pending_ts = time.time()
                     _hk_win_evt.set()
                     return 1  # 吃掉:不让 Windows Terminal Quake 等后续钩子抢走
-            if wParam == 0x0101 and kb.vkCode in (0x5B, 0x5C) and _hk_pending_winup:
-                _hk_pending_winup = False
-                return 1  # 吃掉 Win 弹起,否则系统视为单独按 Win → 弹开始菜单
+            if wParam == 0x0101 and kb.vkCode in (0x5B, 0x5C) and \
+                    time.time() - _hk_pending_ts < 2:
+                _hk_pending_ts = 0.0
+                _inject_dummy_key()
+                return 0  # 放行 Win 弹起(不卡键);干扰键已注入,不会弹开始菜单
     except Exception:
         pass
     return _user32.CallNextHookEx(None, nCode, wParam, lParam)
