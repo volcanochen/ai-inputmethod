@@ -32,3 +32,12 @@ ime-prototype\.venv\Scripts\python.exe demo\server.py
 - 解码器:M2 版 beam 词格解码(位置×尾词)+ unigram 词频 + 句内 bigram PPMI(157 万词对);
 - 重排:Qwen2.5-0.5B 本地 GPU 推理,启动时预热,后续每次 ~40ms;
 - 首次请求可能偏慢(CUDA 初始化),预热在服务启动时已完成。
+
+## M3:演示服务即引擎服务
+
+`server.py` 除演示页面外,同时是小狼毫输入法(Lua Translator)的常驻引擎服务,两者经 `%APPDATA%\Rime\ai_bridge\` 文件桥交换数据。M3.5 新增:
+
+- **设置面板**(页面 M3 区块):上下文优先级(auto / OCR 优先 / 仅 OCR)、AI 排序与词频排序开关(自由组合)、OCR 截取区域宽高与红框开关,保存到 `config.json` 持久化;
+- **AI vs 频率排序对比**:展示 AI 相对词频序调整了哪些候选(候选注释 `频N↑x/↓x`);
+- **调试端点** `/api/ime/debug`:当前焦点控件、双上下文(short=光标前文本 / long=OCR 截屏)、最近请求日志;
+- **OCR 兜底链路**:UIA/WM 读不到光标前文本时截屏识别;`Win+\``(LL 键盘钩子)/`Ctrl+Alt+O` 手动截屏,HUD 浮窗显示状态,红框 overlay 标示截取区域。
