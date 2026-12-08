@@ -84,14 +84,18 @@ class Decoder:
         # 逐选"候选使用,不进解码词格(避免大量低频字扰动 beam)
         self.singles = defaultdict(list)
         try:
-            from pypinyin import lazy_pinyin
+            from pypinyin import pinyin, Style
             for code in range(0xB0A1, 0xD7F9 + 1):
                 ch = bytes([code >> 8, code & 0xFF]).decode("gb2312", errors="ignore")
                 if not ch:
                     continue
-                py = "".join(lazy_pinyin(ch, errors="ignore"))
-                if py and py.isascii():
-                    self.singles[py].append((ch, 50))
+                # heteronym:多音字全读音注册(长=chang/zhang、行=hang/xing…
+                # 词库只记默认读音,chang 打不出"长"就是这个原因)
+                for r in pinyin(ch, heteronym=True, style=Style.NORMAL, errors="ignore"):
+                    for py in r:
+                        py = (py or "").strip()
+                        if py and py.isascii() and (ch, 50) not in self.singles[py]:
+                            self.singles[py].append((ch, 50))
         except Exception as e:
             print("[decoder] 单字补充索引失败:", e)
 

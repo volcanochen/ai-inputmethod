@@ -182,6 +182,19 @@ CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json
 OCR_HUD = {"state": "待机", "text": "", "region": None}  # HUD/红框浮窗内容(HUD 线程定时读)
 _LAST_SORT = {"freq": [], "final": [], "moves": "", "rank": {}}  # 最近排序对比:词频序/final序/AI调整/词频序位
 _LAST_SGL = {"syl": "", "chars": []}  # 单字候选(间隔混入候选列表,注释标"单"供 Lua 逐字上屏)
+_CTX2 = {"short": "", "long": ""}  # 双上下文:short=光标前文本(末20字),long=截屏OCR(末64字)
+SHORT_CTX_N = 20  # 短上下文字数(光标前几个词,用户指定的重要上下文)
+LONG_CTX_N = 64   # 长上下文字数(截屏OCR)——合并 ≤ ~85 字,落在 CUDA Graph 96 token 内
+
+
+def _ctx_merged() -> str:
+    """合并两种上下文(用户反馈:短=光标前几个词,长=截屏OCR,两种都要):
+    长上下文提供主题背景放前面,短上下文贴近预测点放末尾;总长控制在
+    CUDA Graph 96 token 内,超长会退化为慢速动态路径(~400ms)。"""
+    s, l = _CTX2["short"], _CTX2["long"]
+    if s and l:
+        return l + " " + s
+    return s or l
 
 
 def _load_cfg():
@@ -439,6 +452,7 @@ def _ocr_maybe(hwnd, dbg: dict, active: bool, manual: bool = False) -> str:
     节流窗口内返回上次识别结果(ocr_first 模式下当作实时上下文用)。
     ocr_auto=0(默认)时仅手动触发(热键/ocr_now),自动路径只回放上次结果。
     状态同步到 OCR_HUD 浮窗。"""
+    global CTX_VER
     now = time.time()
     if not manual and not IME_CFG.get("ocr_auto", 0):
         OCR_HUD["state"] = "手动模式(按 Win+` 截取上下文)"
@@ -457,6 +471,9 @@ def _ocr_maybe(hwnd, dbg: dict, active: bool, manual: bool = False) -> str:
         _OCR_STATE["last_text"] = text
         OCR_HUD["state"] = f"识别完成 {ms}ms"
         OCR_HUD["text"] = text
+        if text != _CTX2["long"]:
+            _CTX2["long"] = text[-LONG_CTX_N:]
+            CTX_VER += 1
     else:
         OCR_HUD["state"] = f"识别完成 {ms}ms(无文字)"
         OCR_HUD["text"] = ""
@@ -602,6 +619,10 @@ def _uia_worker():
                         if text:
                             CUR_CTRL["src"] = "WM"
                             dbg["how"] = dbg.get("how", "") + "+WM_GETTEXT"
+                    if text and text[-SHORT_CTX_N:] != _CTX2["short"]:
+                        # 短上下文(光标前几个词,用户指定的关键上下文)
+                        _CTX2["short"] = text[-SHORT_CTX_N:]
+                        CTX_VER += 1
                     if not text and hwnd:
                         # UIA/WM_GETTEXT 都读不到(经常发生)→ 截图 OCR 兜底
                         dbg["uia_failed"] = True
@@ -853,7 +874,7 @@ def ime_translate(p: str):
         return PlainTextResponse("MS\t0")
     baseline, ms1 = _ime_stage_decode(p)
     sgl, syl0 = _LAST_SGL["chars"], _LAST_SGL["syl"]
-    final, ms2, ctx_used, _ok = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
+    final, ms2, ctx_used, _ok = _ime_stage_rerank(baseline, _ctx_merged())
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
     out = [f"{t}\t{n}" for t, n in _ime_lines(final, sgl=sgl, rank=_LAST_SORT.get("rank"))]
@@ -995,7 +1016,7 @@ def _ime_bridge_worker():
                                        _LAST_RESP.get("sgl"), _LAST_RESP.get("syl", ""))
                 elif req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
-                    ctrl_text = CUR_CTRL.get("text", "")
+                    ctrl_text = _ctx_merged()
                     ctrl_src = CUR_CTRL.get("src", "")
                     _last_req_ts = time.time()
                     last_key = key
@@ -1248,6 +1269,8 @@ def _hotkey_refresh():
         if text:
             CUR_CTRL["text"] = text[-CTX_TAIL:]
             CUR_CTRL["src"] = "OCR"
+            if text[-LONG_CTX_N:] != _CTX2["long"]:
+                _CTX2["long"] = text[-LONG_CTX_N:]
             CTX_VER += 1
             OCR_HUD["state"] = "热键刷新完成"
             OCR_HUD["text"] = text
