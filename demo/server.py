@@ -711,10 +711,11 @@ def _ime_stage_decode(pinyin_raw: str):
                     baseline.append(w)
                     seen.add(w)
     ms = round((time.perf_counter() - t0) * 1000, 1)
-    # 单字混排(用户反馈:单字不能整块前置,否则 AI 优化失去意义;按词频混进
-    # 词候选,AI 重排一视同仁按上下文调整)。词库逐字覆盖不足(词库 jie 单字
-    # 只有 6 个,连"截"都没有)→ 叠加 GB2312 单字补充索引(词频常数补底)。
-    # Lua 对注释"单"的候选只覆盖首音节,选中后剩余拼音继续组字(截→ping→屏)
+    # 单字候选(用户反馈:所有词到头了再显示单字,不做间隔混排/前置):
+    # 查首音节单字(含 u/v 变体),词库逐字覆盖不足(词库 jie 单字只有 6 个,
+    # 连"截"都没有)→ 叠加 GB2312 单字补充索引(词频常数补底)。
+    # Lua 对注释"单"的候选只覆盖首音节,选中后剩余拼音继续组字(截→ping→屏)。
+    # 词少(<AI 池 10 个)时单字自然进入 AI 池获得上下文排序;词多时 AI 专注词
     _LAST_SGL["syl"] = syls[0] if syls else ""
     _LAST_SGL["chars"] = []
     if syls:
@@ -730,20 +731,8 @@ def _ime_stage_decode(pinyin_raw: str):
             for w, fr in entries:
                 if len(w) == 1 and w not in baseline and fr > pool.get(w, 0):
                     pool[w] = fr
-        chars = [w for w, _ in sorted(pool.items(), key=lambda x: (-x[1], x[0]))][:16]
-        if chars:
-            # 间隔混排(用户反馈:单字整块前置会让 AI 失去意义;纯词频混排又会
-            # 让高频单字霸占 AI 池 [:10],词进不了重排)→ 每两个词插一个单字,
-            # AI 池同时含词与单字,重排按上下文一视同仁调整
-            merged, ci = [], 0
-            for idx, w in enumerate(baseline):
-                merged.append(w)
-                if (idx + 1) % 2 == 0 and ci < len(chars):
-                    merged.append(chars[ci])
-                    ci += 1
-            merged.extend(chars[ci:])
-            baseline = merged
-            _LAST_SGL["chars"] = chars
+        _LAST_SGL["chars"] = [w for w, _ in
+                              sorted(pool.items(), key=lambda x: (-x[1], x[0]))][:16]
     IME_LOG.append({"ts": round(time.time(), 1), "p": pinyin,
                     "n": len(baseline), "ms": ms})
     return baseline, ms
@@ -801,20 +790,19 @@ def _ime_stage_rerank(baseline, ctrl_text: str = "", lock_timeout: float = None)
 
 
 def _ime_lines(cands, ai_n: int = 5, sgl=None):
-    """候选注释:单字候选(在 sgl 集合中)恒标"单"(Lua 据此只覆盖首音节,
-    实现逐字上屏);词候选按 ai_n 标 AI·n / 频·n(n = 词在词候选中的序位)。"""
-    sset = set(sgl or [])
+    """候选注释:词候选按 ai_n 标 AI·n / 频·n;单字候选(sgl)附在所有词之后
+    恒标"单"(用户反馈:词到头了再显示单字;Lua 据此只覆盖首音节,逐字上屏)。"""
     out, ai_left, ai_pos, fr_pos = [], ai_n, 0, 0
     for t in cands:
-        if t in sset:
-            out.append((t, "单"))
-        elif ai_left > 0:
+        if ai_left > 0:
             ai_pos += 1
             out.append((t, f"AI·{ai_pos}"))
             ai_left -= 1
         else:
             fr_pos += 1
             out.append((t, f"频·{fr_pos}"))
+    for c in (sgl or []):
+        out.append((c, "单"))
     return out
 
 
