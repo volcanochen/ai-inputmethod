@@ -272,10 +272,42 @@ def _caret_rect():
         return None
 
 
-def _ocr_window_top(hwnd) -> str:
-    """OCR 目标窗口自身内容:PrintWindow 渲染(只取当前进程窗口,不被遮挡的
-    其他窗口污染)。裁剪区域优先按光标位置(光标上方一行),退化到客户区顶部;
-    区域内含菜单栏时识别质量差,故带来源标签让用户可判断。"""
+def _gdi_capture(x: int, y: int, w: int, h: int) -> bytes:
+    """GDI BitBlt 屏幕区域直抓 → BGRA 像素字节(小区域 ~5ms,远快于整窗渲染)"""
+    import ctypes as _c
+    hdc = _user32.GetDC(None)
+    try:
+        mem = _gdi32.CreateCompatibleDC(hdc)
+
+        class BMIH(_c.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                        ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                        ("biClrImportant", wintypes.DWORD)]
+        bmi = BMIH()
+        bmi.biSize = _c.sizeof(BMIH)
+        bmi.biWidth, bmi.biHeight = w, -h
+        bmi.biPlanes, bmi.biBitCount = 1, 32
+        bmi.biCompression = 0
+        pv = _c.c_void_p()
+        hbm = _gdi32.CreateDIBSection(hdc, _c.byref(bmi), 0, _c.byref(pv), None, 0)
+        old = _gdi32.SelectObject(mem, hbm)
+        _gdi32.BitBlt(mem, 0, 0, w, h, hdc, x, y, 0x00CC0020)  # SRCCOPY
+        data = _c.string_at(pv, w * h * 4)
+        _gdi32.SelectObject(mem, old)
+        _gdi32.DeleteObject(hbm)
+        _gdi32.DeleteDC(mem)
+        return data
+    finally:
+        _user32.ReleaseDC(None, hdc)
+
+
+def _ocr_window_top(hwnd, full: bool = False) -> str:
+    """OCR 目标窗口内容。full=True(热键手动刷新):整窗口客户区,PrintWindow
+    渲染;常规:裁剪区(光标/鼠标上方一行),BitBlt 屏幕直抓 ~5ms(候选窗在
+    光标下方,上方区域极少被遮挡,红框可见可判断)。同进程窗口跳过。"""
     eng = _get_ocr_engine()
     if eng is None or not hwnd:
         return ""
@@ -311,43 +343,54 @@ def _ocr_window_top(hwnd) -> str:
                 cx, cy = cpt2.x - wr.left, cpt2.y - wr.top
             else:
                 cx, cy = None, None
-        ow = int(IME_CFG.get("ocr_w", 800))
-        oh = int(IME_CFG.get("ocr_h", 300))
-        if cx is not None:
+        ow = int(IME_CFG.get("ocr_w", 1200))
+        oh = int(IME_CFG.get("ocr_h", 600))
+        if full:
+            # 热键手动刷新:整窗口客户区(不受小框限制)
+            ox, oy = 0, 0
+            cw, ch = min(w, 2000), min(h, 1200)
+        elif cx is not None:
             ox = max(0, cx - ow // 2)
             oy = max(0, cy - (oh - 30))
-        cw = min(w - ox, ow)
-        ch = min(h - oy, oh)
+            cw = min(w - ox, ow)
+            ch = min(h - oy, oh)
+        else:
+            cw, ch = min(w, ow), min(h, oh)
         if cw < 50 or ch < 30:
             return ""
         OCR_HUD["region"] = [wr.left + ox, wr.top + oy, cw, ch]
-        # PrintWindow 渲染整窗口为 BGRA
-        hdc = _user32.GetDC(None)
-        mem = _gdi32.CreateCompatibleDC(hdc)
-        class BMIH(_c.Structure):
-            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
-                        ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
-                        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
-                        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
-                        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
-                        ("biClrImportant", wintypes.DWORD)]
-        bmi = BMIH()
-        bmi.biSize = _c.sizeof(BMIH)
-        bmi.biWidth, bmi.biHeight = w, -h
-        bmi.biPlanes, bmi.biBitCount = 1, 32
-        bmi.biCompression = 0
-        pv = _c.c_void_p()
-        hbm = _gdi32.CreateDIBSection(hdc, _c.byref(bmi), 0, _c.byref(pv), None, 0)
-        old = _gdi32.SelectObject(mem, hbm)
-        _user32.PrintWindow(hwnd, mem, 2)  # PW_RENDERFULLCONTENT(支持 Chromium/DWM)
-        data = _c.string_at(pv, w * h * 4)
-        _gdi32.SelectObject(mem, old)
-        _gdi32.DeleteObject(hbm)
-        _gdi32.DeleteDC(mem)
-        _user32.ReleaseDC(None, hdc)
-        # 裁客户区顶部区域
-        crop = b"".join(data[(oy + y) * w * 4 + ox * 4:(oy + y) * w * 4 + ox * 4 + cw * 4]
-                        for y in range(ch))
+        if full:
+            # 整窗渲染:PrintWindow(避免遮挡窗口污染)
+            hdc = _user32.GetDC(None)
+            mem = _gdi32.CreateCompatibleDC(hdc)
+            class BMIH(_c.Structure):
+                _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                            ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                            ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                            ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                            ("biClrImportant", wintypes.DWORD)]
+            bmi = BMIH()
+            bmi.biSize = _c.sizeof(BMIH)
+            bmi.biWidth, bmi.biHeight = w, -h
+            bmi.biPlanes, bmi.biBitCount = 1, 32
+            bmi.biCompression = 0
+            pv = _c.c_void_p()
+            hbm = _gdi32.CreateDIBSection(hdc, _c.byref(bmi), 0, _c.byref(pv), None, 0)
+            old = _gdi32.SelectObject(mem, hbm)
+            _user32.PrintWindow(hwnd, mem, 2)  # PW_RENDERFULLCONTENT(支持 Chromium/DWM)
+            data = _c.string_at(pv, w * h * 4)
+            _gdi32.SelectObject(mem, old)
+            _gdi32.DeleteObject(hbm)
+            _gdi32.DeleteDC(mem)
+            _user32.ReleaseDC(None, hdc)
+            crop = b"".join(data[(oy + y) * w * 4 + ox * 4:(oy + y) * w * 4 + ox * 4 + cw * 4]
+                            for y in range(ch))
+        else:
+            # 小区域提速:BitBlt 屏幕直抓(~5ms;区域在光标上方,极少被遮挡)
+            crop = _gdi_capture(wr.left + ox, wr.top + oy, cw, ch)
+            if not crop:
+                return ""
         from winrt.windows.security.cryptography import CryptographicBuffer
         from winrt.windows.graphics.imaging import (SoftwareBitmap,
                                                     BitmapPixelFormat)
@@ -368,7 +411,7 @@ def _ocr_maybe(hwnd, dbg: dict, active: bool) -> str:
     节流窗口内返回上次识别结果(ocr_first 模式下当作实时上下文用)。
     状态同步到 OCR_HUD 浮窗。"""
     now = time.time()
-    interval = 0.5 if active else 2.0
+    interval = 0.8 if active else 2.5  # 打字卡顿反馈:活跃期放宽,OCR 让路打字
     if now - _OCR_STATE["last"] < interval:
         return _OCR_STATE.get("last_text", "")
     _OCR_STATE["last"] = now
@@ -825,8 +868,11 @@ def _ime_bridge_worker():
                     _latest_key = key
                     final = None
                     if _last_rerank_ms <= 120:
+                        # 只等 20ms:拿不到锁立即写 base(看门狗线程不被阻塞——
+                        # 之前等锁 0.25s 期间新请求排队,Lua 300ms 窗口内什么
+                        # 都拿不到,即"不出候选字";base 2ms 必达,永不空窗)
                         final, ms2, ctx_used, ok = _ime_stage_rerank(
-                            baseline, ctrl_text, lock_timeout=0.25)
+                            baseline, ctrl_text, lock_timeout=0.02)
                         if ok:
                             _last_rerank_ms = ms2
                             ms = round(ms1 + ms2, 1)
@@ -964,6 +1010,34 @@ def _hud_worker():
         print("[hud] 浮窗退出:", e, flush=True)
 
 
+def _hotkey_worker():
+    """全局热键 Ctrl+Alt+O:手动截屏整窗口刷新上下文(自动 OCR 小框之外的手段)"""
+    import ctypes as _c
+    global CTX_VER
+    if not _user32.RegisterHotKey(None, 1, 0x0002 | 0x0001, 0x4F):  # Ctrl+Alt+O
+        print("[hotkey] Ctrl+Alt+O 注册失败(可能被占用)", flush=True)
+        return
+    msg = wintypes.MSG()
+    while _user32.GetMessageW(_c.byref(msg), None, 0, 0) > 0:
+        if msg.message == 0x0312:  # WM_HOTKEY
+            OCR_HUD["state"] = "热键截屏中…(整窗口)"
+            try:
+                hwnd = _user32.GetForegroundWindow()
+                text = _ocr_window_top(hwnd, full=True)
+                if text:
+                    CUR_CTRL["text"] = text[-CTX_TAIL:]
+                    CUR_CTRL["src"] = "OCR"
+                    CTX_VER += 1
+                    OCR_HUD["state"] = "热键刷新完成"
+                    OCR_HUD["text"] = text
+                else:
+                    OCR_HUD["state"] = "热键刷新完成(无文字)"
+            except Exception as e:
+                OCR_HUD["state"] = f"热键刷新失败: {str(e)[:40]}"
+        _user32.TranslateMessage(_c.byref(msg))
+        _user32.DispatchMessageW(_c.byref(msg))
+
+
 def _warmup():
     """CUDA Graph 分桶预热:遍历常用形状组合建桶(ctx 8 的倍数 × 候选 4 的倍数,
     批=10 重排池),消除新桶首查 ~300ms 卡顿——final 几乎总能赶在 Lua 窗口内,
@@ -989,4 +1063,5 @@ if __name__ == "__main__":
     threading.Thread(target=_ime_bridge_worker, daemon=True).start()
     threading.Thread(target=_warmup, daemon=True).start()
     threading.Thread(target=_hud_worker, daemon=True).start()
+    threading.Thread(target=_hotkey_worker, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
