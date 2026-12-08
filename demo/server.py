@@ -305,6 +305,55 @@ def _gdi_capture(x: int, y: int, w: int, h: int) -> bytes:
         _user32.ReleaseDC(None, hdc)
 
 
+def _ocr_pick_text(res) -> str:
+    """OCR 结果按行过滤(用户反馈识别混入 UI 噪声如 'Worked for 8s'):
+    丢弃无中文且短(≤24 字符)的行——按钮/状态/图标文字;保留含中文的正文行"""
+    try:
+        lines = list(res.lines)
+    except Exception:
+        lines = []
+    out = []
+    for ln in lines:
+        t = (ln.text or "").replace(" ", "").replace("\u3000", "")
+        if not t:
+            continue
+        has_cn = any("\u4e00" <= ch <= "\u9fff" for ch in t)
+        if has_cn or len(t) > 24:
+            out.append(t)
+    if not lines:
+        # 无行结构时退回全文
+        return (res.text or "").replace(" ", "").replace("\u3000", "")
+    return "".join(out)
+
+
+def _ocr_screen_full() -> str:
+    """热键全屏截图:主屏工作区(自动排除任务栏)BitBlt 直抓 → OCR → 行过滤"""
+    eng = _get_ocr_engine()
+    if eng is None:
+        return ""
+    try:
+        import ctypes as _c
+        wa = wintypes.RECT()
+        _user32.SystemParametersInfoW(0x0030, 0, _c.byref(wa), 0)  # SPI_GETWORKAREA
+        w, h = wa.right - wa.left, wa.bottom - wa.top
+        OCR_HUD["region"] = [wa.left, wa.top, w, h]
+        crop = _gdi_capture(wa.left, wa.top, w, h)
+        if not crop:
+            return ""
+        from winrt.windows.security.cryptography import CryptographicBuffer
+        from winrt.windows.graphics.imaging import (SoftwareBitmap,
+                                                    BitmapPixelFormat)
+        buf = CryptographicBuffer.create_from_byte_array(crop)
+        sb = SoftwareBitmap(BitmapPixelFormat.BGRA8, w, h)
+        sb.copy_from_buffer(buf)
+        op = eng.recognize_async(sb)
+        res = _OCR_STATE["loop"].run_until_complete(op)
+        return _ocr_pick_text(res)[-CTX_TAIL:]
+    except Exception as e:
+        CUR_CTRL["dbg"] = {"how": "ocr-error", "err": str(e)[:80]}
+        return ""
+
+
 def _ocr_window_top(hwnd, full: bool = False) -> str:
     """OCR 目标窗口内容。full=True(热键手动刷新):整窗口客户区,PrintWindow
     渲染;常规:裁剪区(光标/鼠标上方一行),BitBlt 屏幕直抓 ~5ms(候选窗在
@@ -400,7 +449,7 @@ def _ocr_window_top(hwnd, full: bool = False) -> str:
         sb.copy_from_buffer(buf)
         op = eng.recognize_async(sb)
         res = _OCR_STATE["loop"].run_until_complete(op)
-        return (res.text or "").replace(" ", "").replace("\u3000", "")[-CTX_TAIL:]
+        return _ocr_pick_text(res)[-CTX_TAIL:]
     except Exception as e:
         dbg_hint = str(e)[:80]
         CUR_CTRL["dbg"] = {"how": "ocr-error", "err": dbg_hint}
@@ -1031,19 +1080,23 @@ def _hud_worker():
 
 
 def _hotkey_worker():
-    """全局热键 Ctrl+Alt+O:手动截屏整窗口刷新上下文(自动 OCR 小框之外的手段)"""
+    """全局热键 Win+`(主)与 Ctrl+Alt+O(备):手动全屏截图刷新上下文。
+    截主屏工作区(自动排除任务栏),OCR 按行过滤 UI 噪声保留正文。"""
     import ctypes as _c
     global CTX_VER
-    if not _user32.RegisterHotKey(None, 1, 0x0002 | 0x0001, 0x4F):  # Ctrl+Alt+O
-        print("[hotkey] Ctrl+Alt+O 注册失败(可能被占用)", flush=True)
+    ok1 = _user32.RegisterHotKey(None, 1, 0x0004, 0xC0)  # MOD_WIN + VK_OEM_3(`)
+    ok2 = _user32.RegisterHotKey(None, 2, 0x0002 | 0x0001, 0x4F)  # Ctrl+Alt+O
+    if not (ok1 or ok2):
+        print("[hotkey] 热键注册全部失败(可能被占用)", flush=True)
         return
+    if not ok1:
+        print("[hotkey] Win+` 注册失败(可能被占用),仅 Ctrl+Alt+O 可用", flush=True)
     msg = wintypes.MSG()
     while _user32.GetMessageW(_c.byref(msg), None, 0, 0) > 0:
         if msg.message == 0x0312:  # WM_HOTKEY
-            OCR_HUD["state"] = "热键截屏中…(整窗口)"
+            OCR_HUD["state"] = "热键截屏中…(全屏工作区)"
             try:
-                hwnd = _user32.GetForegroundWindow()
-                text = _ocr_window_top(hwnd, full=True)
+                text = _ocr_screen_full()
                 if text:
                     CUR_CTRL["text"] = text[-CTX_TAIL:]
                     CUR_CTRL["src"] = "OCR"
