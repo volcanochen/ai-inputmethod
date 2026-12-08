@@ -78,6 +78,23 @@ class Decoder:
             self.by_initial[("".join(s[0] for s in syls), n)].append((e["w"], e["fr"], e["py"]))
         self.syl_cache = {}
 
+        # 单字补充索引(词库逐字覆盖不足:词库里 jie 的单字只有接/街/皆/届/界/解,
+        # 连"截"都没有,逐字上屏打不出"截屏"):用 pypinyin 给 GB2312 一级字
+        # (3755 字,按拼音排序)生成 拼音→字 列表,词频按常数补底。仅供"单字
+        # 逐选"候选使用,不进解码词格(避免大量低频字扰动 beam)
+        self.singles = defaultdict(list)
+        try:
+            from pypinyin import lazy_pinyin
+            for code in range(0xB0A1, 0xD7F9 + 1):
+                ch = bytes([code >> 8, code & 0xFF]).decode("gb2312", errors="ignore")
+                if not ch:
+                    continue
+                py = "".join(lazy_pinyin(ch, errors="ignore"))
+                if py and py.isascii():
+                    self.singles[py].append((ch, 50))
+        except Exception as e:
+            print("[decoder] 单字补充索引失败:", e)
+
         # 句内 bigram(可选,bigram.json 不存在时退化为纯 unigram)
         self.bigram = {}
         self.uni_left = {}

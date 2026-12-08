@@ -253,7 +253,7 @@ async function m3run(){
     const r=await fetch('/api/ime/translate?p='+encodeURIComponent(p));
     const txt=await r.text();
     let ms='',xctx='';
-    m3top=txt.split(/\r?\n/).filter(l=>l&&!l.startsWith('MS\t')&&!l.startsWith('X=')&&!l.startsWith('M=')).map(l=>{
+    m3top=txt.split(/\r?\n/).filter(l=>l&&!l.startsWith('MS\t')&&!l.startsWith('X=')&&!l.startsWith('M=')&&!l.startsWith('Y=')).map(l=>{
       const i=l.indexOf('\t');return i<0?l:l.slice(0,i);
     });
     const m=txt.match(/MS\t(\S+)/);if(m)ms=m[1];

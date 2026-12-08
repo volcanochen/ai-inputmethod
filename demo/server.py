@@ -181,6 +181,8 @@ IME_CFG = {"ctx_priority": "auto", "sort_ai": 1, "sort_freq": 1, "ocr_auto": 0,
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 OCR_HUD = {"state": "待机", "text": "", "region": None}  # HUD/红框浮窗内容(HUD 线程定时读)
 _LAST_SORT = {"freq": [], "final": [], "moves": ""}  # 最近排序对比:词频序/final序/AI位置调整
+_LAST_SGL = {"syl": "", "chars": [], "front": False}  # 首音节单字候选(逐字上屏用)
+RARE_WORD_FR = 300  # 整词候选最大词频低于此值 → 判定生僻词,单字候选前置
 
 
 def _load_cfg():
@@ -710,6 +712,32 @@ def _ime_stage_decode(pinyin_raw: str):
                     baseline.append(w)
                     seen.add(w)
     ms = round((time.perf_counter() - t0) * 1000, 1)
+    # 单字逐选(用户反馈:偏僻词候选里没有,允许按音节逐字上屏,选两次构成词):
+    # 查首音节单字(含 u/v 变体);整词最大词频低于阈值判定生僻 → 单字前置,
+    # 否则附在词候选尾部(翻页可达)。Lua 收到注释"单"的候选只覆盖首音节,
+    # 选中后剩余拼音继续组字(截→ping→屏 = 截屏)
+    _LAST_SGL["syl"] = syls[0] if syls else ""
+    _LAST_SGL["chars"] = []
+    _LAST_SGL["front"] = False
+    if len(syls) >= 2:
+        fs_set = {syls[0]}
+        if "v" in syls[0]:
+            fs_set.add(syls[0].replace("v", "u"))
+        m = re.fullmatch(r"([nl])u", syls[0])
+        if m:
+            fs_set.add(m.group(1) + "v")
+        pool = {}
+        for fs in fs_set:
+            entries = list(DEC.by_key.get((fs, 1), [])) + list(DEC.singles.get(fs, []))
+            for w, fr in entries:
+                if len(w) == 1 and w not in baseline and fr > pool.get(w, 0):
+                    pool[w] = fr
+        sgl = [w for w, _ in sorted(pool.items(), key=lambda x: (-x[1], x[0]))][:16]
+        if sgl:
+            full_fr = DEC.by_key.get(("".join(syls), len(syls)), [])
+            best_fr = max((fr for _, fr in full_fr), default=0)
+            _LAST_SGL["chars"] = sgl
+            _LAST_SGL["front"] = best_fr < RARE_WORD_FR
     IME_LOG.append({"ts": round(time.time(), 1), "p": pinyin,
                     "n": len(baseline), "ms": ms})
     return baseline, ms
@@ -766,15 +794,31 @@ def _ime_stage_rerank(baseline, ctrl_text: str = "", lock_timeout: float = None)
         _ENGINE_LOCK.release()
 
 
-def _ime_lines(cands, ai_n: int = 5):
-    """候选注释:前 ai_n 个标 AI(第一页),其余为词频序(翻页内容)"""
-    return [(c, ("AI·" if i < ai_n else "频·") + str(i + 1)) for i, c in enumerate(cands)]
+def _ime_lines(cands, ai_n: int = 5, sgl=None, sgl_front: bool = False):
+    """组合 词候选 + 首音节单字候选,生成 (text, 注释) 列表。
+    单字恒标"单"(Lua 据此只覆盖首音节,实现逐字上屏);词候选按 ai_n
+    标 AI·n / 频·n(n = 词在词候选中的序位)。sgl_front=True 时单字排在最前。"""
+    combined = ([(c, True) for c in (sgl or [])] + [(w, False) for w in cands]) if sgl_front \
+        else ([(w, False) for w in cands] + [(c, True) for c in (sgl or [])])
+    out, ai_left, ai_pos, fr_pos = [], ai_n, 0, 0
+    for t, is_sgl in combined:
+        if is_sgl:
+            out.append((t, "单"))
+        elif ai_left > 0:
+            ai_pos += 1
+            out.append((t, f"AI·{ai_pos}"))
+            ai_left -= 1
+        else:
+            fr_pos += 1
+            out.append((t, f"频·{fr_pos}"))
+    return out
 
 
 def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", ai_n: int = 5,
-                       moves: str = ""):
-    """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + C= 候选行 + M= AI 排序
-    相对词频序的位置调整(Lua 只按前缀解析 C=/X=/MS=/S=,未知行安全忽略)。
+                       moves: str = "", sgl=None, sgl_front: bool = False, syl_first: str = ""):
+    """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + Y=首音节 + C=候选行
+    (单字候选注释"单",Lua 据此只覆盖首音节实现逐字上屏) + M= AI 排序相对词频
+    序的位置调整(Lua 只按前缀解析 C=/X=/Y=/MS=/S=,未知行安全忽略)。
     base 阶段 ai_n=0(纯词频,注释 频·n)且带 X= 当前上下文(注释标 AI计算中)。
     Lua 轮询是密集自旋,os.replace 会撞上对方打开读(Windows 句柄互斥)——
     重试 ~50ms,成功则缓存到 _LAST_RESP(同键重复请求时立即重写)。"""
@@ -783,9 +827,11 @@ def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", a
     data = f"p={req}\nMS={ms}\nS={stage}\n"
     if xctx:
         data += f"X={xctx}\n"
+    if syl_first:
+        data += f"Y={syl_first}\n"
     if moves:
         data += f"M={moves}\n"
-    for t, n in _ime_lines(cands, ai_n):
+    for t, n in _ime_lines(cands, ai_n, sgl=sgl, sgl_front=sgl_front):
         data += f"C={t}\t{n}\n"
     for _ in range(10):
         try:
@@ -794,7 +840,8 @@ def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", a
             os.replace(tmp, RESP_F)
             _LAST_RESP = {"p": req, "stage": stage, "ms": ms,
                           "cands": list(cands), "xctx": xctx, "ai_n": ai_n,
-                          "moves": moves}
+                          "moves": moves, "sgl": list(sgl or []),
+                          "sgl_front": sgl_front, "syl": syl_first}
             return True
         except OSError:
             time.sleep(0.005)
@@ -807,15 +854,19 @@ def ime_translate(p: str):
     if not p.strip():
         return PlainTextResponse("MS\t0")
     baseline, ms1 = _ime_stage_decode(p)
+    sgl, sgl_front, syl0 = _LAST_SGL["chars"], _LAST_SGL["front"], _LAST_SGL["syl"]
     final, ms2, ctx_used, _ok = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
     out = [f"{t}\t{n}" for t, n in _ime_lines(
         final, (5 if IME_CFG.get("sort_freq", 1) else 20)
-        if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0)]
+        if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
+        sgl=sgl, sgl_front=sgl_front)]
     xtag = _ctx_tag(ctx_used, CUR_CTRL.get("src", ""))
     if xtag:
         out.append(f"X={xtag}")
+    if syl0:
+        out.append(f"Y={syl0}")
     if _LAST_SORT.get("moves"):
         out.append(f"M={_LAST_SORT['moves']}")
     out.append(f"MS\t{ms}")
@@ -945,7 +996,9 @@ def _ime_bridge_worker():
                     # 响应,Lua 匹配不到自己的 p,等满窗口超时 → 无候选空窗
                     _write_bridge_resp(req, _LAST_RESP["stage"], _LAST_RESP["ms"],
                                        _LAST_RESP["cands"], _LAST_RESP["xctx"],
-                                       _LAST_RESP["ai_n"], _LAST_RESP.get("moves", ""))
+                                       _LAST_RESP["ai_n"], _LAST_RESP.get("moves", ""),
+                                       _LAST_RESP.get("sgl"), _LAST_RESP.get("sgl_front", False),
+                                       _LAST_RESP.get("syl", ""))
                 elif req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
                     ctrl_text = CUR_CTRL.get("text", "")
@@ -967,17 +1020,23 @@ def _ime_bridge_worker():
                                                _ctx_tag(ctx_used, ctrl_src),
                                                ai_n=(5 if IME_CFG.get("sort_freq", 1) else 20)
                                                if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
-                                               moves=_LAST_SORT.get("moves", ""))
+                                               moves=_LAST_SORT.get("moves", ""),
+                                               sgl=_LAST_SGL["chars"], sgl_front=_LAST_SGL["front"],
+                                               syl_first=_LAST_SGL["syl"])
                             IME["last_ms"] = ms
                     if final is None:
                         # 慢路径(锁忙/上次重排 >120ms):基线立即写,LLM 后台算完替换
                         bx = _ctx_tag(ctrl_text, ctrl_src) or (
                             "[OCR截屏中…]" if CUR_CTRL.get("ocr_busy") else "")
                         _write_bridge_resp(req, "base", ms1, baseline[:20],
-                                           bx, ai_n=0)
+                                           bx, ai_n=0,
+                                           sgl=_LAST_SGL["chars"], sgl_front=_LAST_SGL["front"],
+                                           syl_first=_LAST_SGL["syl"])
 
                         def _finalize(req=req, baseline=baseline, ms1=ms1,
-                                      ctrl_text=ctrl_text, ctrl_src=ctrl_src, key=key):
+                                      ctrl_text=ctrl_text, ctrl_src=ctrl_src, key=key,
+                                      sgl=_LAST_SGL["chars"], sgl_front=_LAST_SGL["front"],
+                                      syl_first=_LAST_SGL["syl"]):
                             # 连打时跳过积压请求,只算最新——保证最后一键的 final
                             # 及时算完(用户停止输入时,首选一定是 AI 排序结果)
                             if key != _latest_key:
@@ -991,7 +1050,9 @@ def _ime_bridge_worker():
                                                        _ctx_tag(ctx_used, ctrl_src),
                                                        ai_n=(5 if IME_CFG.get("sort_freq", 1) else 20)
                                                        if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
-                                                       moves=_LAST_SORT.get("moves", ""))
+                                                       moves=_LAST_SORT.get("moves", ""),
+                                                       sgl=sgl, sgl_front=sgl_front,
+                                                       syl_first=syl_first)
                                     IME["last_ms"] = ms
                             except Exception:
                                 pass

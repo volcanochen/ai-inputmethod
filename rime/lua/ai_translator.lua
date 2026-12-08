@@ -29,7 +29,9 @@ end
 local cache = { input = nil, cands = nil, ms = nil }
 
 local function translate(input, seg, env)
-  if seg.start ~= 0 or seg._end ~= #input then return end
+  -- input 是本段的原始码;逐字上屏后剩余拼音会作为新段再次进来(段起点不再
+  -- 是 0),只要求段跨度与其码长一致,且是纯拼音
+  if (seg._end - seg.start) ~= #input then return end
   if not input:match("^[a-z']+$") then return end
 
   -- 不缓存候选(用户反馈:AI 完成后显示不更新)——每次都新鲜轮询,
@@ -39,7 +41,7 @@ local function translate(input, seg, env)
   -- 协议:引擎同步优先(典型 ~30ms 一次写 final);慢路径才两阶段(base 先出)
   -- final 常态远快于窗口,只在冷桶等极端场景等满窗口后显示基线候选
   write_file(BRIDGE .. "\\request.txt", input .. "\n")
-  local cands, ms, xctx, stage_out = {}, nil, nil, nil
+  local cands, ms, xctx, stage_out, ysyl = {}, nil, nil, nil, nil
   local deadline = os.clock() + 0.30
   while os.clock() < deadline do
     local resp = read_file(BRIDGE .. "\\response.txt")
@@ -56,6 +58,7 @@ local function translate(input, seg, env)
         end
         ms = resp:match("\nMS=([^\r\n]+)")
         xctx = resp:match("\nX=([^\r\n]+)")
+        ysyl = resp:match("\nY=([^\r\n]+)")
         stage_out = stage
         cands = cur
         if stage == nil or stage == "final" then break end
@@ -64,7 +67,8 @@ local function translate(input, seg, env)
   end
 
   for i, c in ipairs(cands) do
-    local comment = c.comment
+    local is_sgl = c.comment == "单"
+    local comment = is_sgl and "单字" or c.comment
     if i == 1 then
       -- 首选注释:耗时 + 本次重排实际使用的前文(让用户知道上下文来源)
       comment = comment .. " ⚡" .. (ms or "?") .. "ms"
@@ -75,7 +79,13 @@ local function translate(input, seg, env)
         end
       end
     end
-    yield(Candidate("ai", seg.start, seg._end, c.text, comment))
+    -- 单字候选只覆盖首音节(Y= 首音节):选中后剩余拼音保留,继续选下一字
+    -- 构成词(如 jieping → 选"截"→ ping → 选"屏" = 截屏)
+    if is_sgl and ysyl and #ysyl > 0 and (seg.start + #ysyl) < seg._end then
+      yield(Candidate("syl", seg.start, seg.start + #ysyl, c.text, comment))
+    else
+      yield(Candidate("ai", seg.start, seg._end, c.text, comment))
+    end
   end
 end
 
