@@ -577,7 +577,7 @@ def _uia_worker():
                 prio = IME_CFG.get("ctx_priority", "auto")
                 active = time.time() - _last_req_ts < 2
                 if prio in ("ocr_first", "ocr"):
-                    # OCR 优先/仅 OCR(用户配置):节流窗口内直接用上次识别结果
+                    # OCR 优先(用户配置):节流窗口内直接用上次识别结果
                     CUR_CTRL["ocr_busy"] = True
                     OCR_HUD["state"] = "OCR 优先模式"
                     try:
@@ -586,7 +586,10 @@ def _uia_worker():
                         CUR_CTRL["ocr_busy"] = False
                     if text:
                         CUR_CTRL["src"] = "OCR"
-                if not text and prio != "ocr":
+                if not text:
+                    # OCR 没有结果时回落 UIA/WM 读光标前文本——用户反馈:输入位置
+                    # 之前的内容(≤10 字最关键)是重要上下文,仅 OCR 模式也要兜底,
+                    # 否则手动模式下没截过屏 = 上下文永远为空,AI 重排从不生效
                     try:
                         text = _read_text_uia(uia, mod, el, dbg)
                     except Exception:
