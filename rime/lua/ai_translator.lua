@@ -41,7 +41,7 @@ local function translate(input, seg, env)
   -- 协议:引擎同步优先(典型 ~30ms 一次写 final);慢路径才两阶段(base 先出)
   -- final 常态远快于窗口,只在冷桶等极端场景等满窗口后显示基线候选
   write_file(BRIDGE .. "\\request.txt", input .. "\n")
-  local cands, ms, xctx, stage_out, ysyl, moves = {}, nil, nil, nil, nil, nil
+  local cands, ms, xctx, stage_out, ysyl = {}, nil, nil, nil, nil
   local deadline = os.clock() + 0.30
   while os.clock() < deadline do
     local resp = read_file(BRIDGE .. "\\response.txt")
@@ -59,7 +59,6 @@ local function translate(input, seg, env)
         ms = resp:match("\nMS=([^\r\n]+)")
         xctx = resp:match("\nX=([^\r\n]+)")
         ysyl = resp:match("\nY=([^\r\n]+)")
-        moves = resp:match("\nM=([^\r\n]+)")
         stage_out = stage
         cands = cur
         if stage == nil or stage == "final" then break end
@@ -71,18 +70,11 @@ local function translate(input, seg, env)
     local is_sgl = c.comment == "单"
     local comment = is_sgl and "单字" or c.comment
     if i == 1 then
-      -- 首选注释:耗时 + 本次重排实际使用的前文(让用户知道上下文来源)
+      -- 首选注释只带耗时(用户反馈:候选窗不显示前文内容;AI 调整情况已由
+      -- 每个候选各自的"频N↑x/↓x"来源标注逐个显示)
       comment = comment .. " ⚡" .. (ms or "?") .. "ms"
-      if xctx and #xctx > 0 then
-        comment = comment .. " · 前文:" .. xctx
-        if stage_out == "base" then
-          comment = comment .. "(AI计算中)"
-        end
-      end
-      -- AI 相对词频序的调整提示(只取前两个,注释太长挤占候选窗)
-      if moves and #moves > 0 then
-        local m1, m2 = moves:match("^([^、]+)、([^、]+)")
-        comment = comment .. " · AI调整:" .. (m2 and (m1 .. "、" .. m2) or m1)
+      if stage_out == "base" then
+        comment = comment .. "(AI计算中)"
       end
     end
     -- 单字候选只覆盖首音节(Y= 首音节):选中后剩余拼音保留,继续选下一字

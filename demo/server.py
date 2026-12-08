@@ -180,7 +180,7 @@ IME_CFG = {"ctx_priority": "auto", "sort_ai": 1, "sort_freq": 1, "ocr_auto": 0,
 # ocr_overlay: OCR 截取区域红框预览(1开/0关); ocr_w/ocr_h: 截取区域宽高(像素)
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 OCR_HUD = {"state": "待机", "text": "", "region": None}  # HUD/红框浮窗内容(HUD 线程定时读)
-_LAST_SORT = {"freq": [], "final": [], "moves": ""}  # 最近排序对比:词频序/final序/AI位置调整
+_LAST_SORT = {"freq": [], "final": [], "moves": "", "rank": {}}  # 最近排序对比:词频序/final序/AI调整/词频序位
 _LAST_SGL = {"syl": "", "chars": []}  # 单字候选(间隔混入候选列表,注释标"单"供 Lua 逐字上屏)
 
 
@@ -758,6 +758,7 @@ def _ime_stage_rerank(baseline, ctrl_text: str = "", lock_timeout: float = None)
     try:
         t0 = time.perf_counter()
         final = list(baseline)[:20]
+        _LAST_SORT["rank"] = {w: i for i, w in enumerate(baseline, 1)}
         sort_ai = bool(IME_CFG.get("sort_ai", 1))
         sort_freq = bool(IME_CFG.get("sort_freq", 1))
         _LAST_SORT["moves"] = ""
@@ -792,29 +793,31 @@ def _ime_stage_rerank(baseline, ctrl_text: str = "", lock_timeout: float = None)
         _ENGINE_LOCK.release()
 
 
-def _ime_lines(cands, ai_n: int = 5, sgl=None):
-    """候选注释:词候选按 ai_n 标 AI·n / 频·n;单字候选(sgl)附在所有词之后
-    恒标"单"(用户反馈:词到头了再显示单字;Lua 据此只覆盖首音节,逐字上屏)。"""
-    out, ai_left, ai_pos, fr_pos = [], ai_n, 0, 0
-    for t in cands:
-        if ai_left > 0:
-            ai_pos += 1
-            out.append((t, f"AI·{ai_pos}"))
-            ai_left -= 1
+def _ime_lines(cands, sgl=None, rank=None):
+    """候选注释(用户反馈:按每个候选"从词频序哪里来"标注,显示在各自候选后;
+    注释由主题 comment 色渲染,与候选文字不同色):
+    词候选 = 频N(原词频序位)/ 频N↑x(被 AI 提前 x 位)/ 频N↓x(被推后 x 位);
+    单字候选 = 单(附在全部词候选之后,Lua 据此只覆盖首音节,逐字上屏)。"""
+    out = []
+    for p, t in enumerate(cands, 1):
+        r = (rank or {}).get(t, p)
+        if r > p:
+            out.append((t, f"频{r}↑{r - p}"))
+        elif r < p:
+            out.append((t, f"频{r}↓{p - r}"))
         else:
-            fr_pos += 1
-            out.append((t, f"频·{fr_pos}"))
+            out.append((t, f"频{r}"))
     for c in (sgl or []):
         out.append((c, "单"))
     return out
 
 
-def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", ai_n: int = 5,
-                       moves: str = "", sgl=None, syl_first: str = ""):
+def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "",
+                       rank=None, moves: str = "", sgl=None, syl_first: str = ""):
     """原子写桥响应;p/MS/S 三行头 + 可选 X=实际使用前文 + Y=首音节 + C=候选行
-    (单字候选注释"单",Lua 据此只覆盖首音节实现逐字上屏) + M= AI 排序相对词频
-    序的位置调整(Lua 只按前缀解析 C=/X=/Y=/MS=/S=,未知行安全忽略)。
-    base 阶段 ai_n=0(纯词频,注释 频·n)且带 X= 当前上下文(注释标 AI计算中)。
+    (词候选注释 频N/频N↑x/频N↓x = 从词频序哪里来;单字注释"单") + M= AI 排序
+    相对词频序的位置调整汇总(Lua 只按前缀解析 C=/X=/Y=/MS=/S=,未知行安全忽略)。
+    base 阶段带 X= 当前上下文。
     Lua 轮询是密集自旋,os.replace 会撞上对方打开读(Windows 句柄互斥)——
     重试 ~50ms,成功则缓存到 _LAST_RESP(同键重复请求时立即重写)。"""
     global _LAST_RESP
@@ -826,7 +829,7 @@ def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", a
         data += f"Y={syl_first}\n"
     if moves:
         data += f"M={moves}\n"
-    for t, n in _ime_lines(cands, ai_n, sgl=sgl):
+    for t, n in _ime_lines(cands, sgl=sgl, rank=rank):
         data += f"C={t}\t{n}\n"
     for _ in range(10):
         try:
@@ -834,9 +837,9 @@ def _write_bridge_resp(req: str, stage: str, ms: float, cands, xctx: str = "", a
                 f.write(data)
             os.replace(tmp, RESP_F)
             _LAST_RESP = {"p": req, "stage": stage, "ms": ms,
-                          "cands": list(cands), "xctx": xctx, "ai_n": ai_n,
-                          "moves": moves, "sgl": list(sgl or []),
-                          "syl": syl_first}
+                          "cands": list(cands), "xctx": xctx,
+                          "rank": dict(rank or {}), "moves": moves,
+                          "sgl": list(sgl or []), "syl": syl_first}
             return True
         except OSError:
             time.sleep(0.005)
@@ -853,10 +856,7 @@ def ime_translate(p: str):
     final, ms2, ctx_used, _ok = _ime_stage_rerank(baseline, CUR_CTRL.get("text", ""))
     ms = round(ms1 + ms2, 1)
     IME["last_ms"] = ms
-    out = [f"{t}\t{n}" for t, n in _ime_lines(
-        final, (5 if IME_CFG.get("sort_freq", 1) else 20)
-        if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
-        sgl=sgl)]
+    out = [f"{t}\t{n}" for t, n in _ime_lines(final, sgl=sgl, rank=_LAST_SORT.get("rank"))]
     xtag = _ctx_tag(ctx_used, CUR_CTRL.get("src", ""))
     if xtag:
         out.append(f"X={xtag}")
@@ -991,7 +991,7 @@ def _ime_bridge_worker():
                     # 响应,Lua 匹配不到自己的 p,等满窗口超时 → 无候选空窗
                     _write_bridge_resp(req, _LAST_RESP["stage"], _LAST_RESP["ms"],
                                        _LAST_RESP["cands"], _LAST_RESP["xctx"],
-                                       _LAST_RESP["ai_n"], _LAST_RESP.get("moves", ""),
+                                       _LAST_RESP.get("rank"), _LAST_RESP.get("moves", ""),
                                        _LAST_RESP.get("sgl"), _LAST_RESP.get("syl", ""))
                 elif req and key != last_key:
                     baseline, ms1 = _ime_stage_decode(req)
@@ -1012,8 +1012,7 @@ def _ime_bridge_worker():
                             ms = round(ms1 + ms2, 1)
                             _write_bridge_resp(req, "final", ms, final,
                                                _ctx_tag(ctx_used, ctrl_src),
-                                               ai_n=(5 if IME_CFG.get("sort_freq", 1) else 20)
-                                               if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
+                                               rank=_LAST_SORT.get("rank"),
                                                moves=_LAST_SORT.get("moves", ""),
                                                sgl=_LAST_SGL["chars"], syl_first=_LAST_SGL["syl"])
                             IME["last_ms"] = ms
@@ -1022,8 +1021,8 @@ def _ime_bridge_worker():
                         bx = _ctx_tag(ctrl_text, ctrl_src) or (
                             "[OCR截屏中…]" if CUR_CTRL.get("ocr_busy") else "")
                         _write_bridge_resp(req, "base", ms1, baseline[:20],
-                                           bx, ai_n=0,
-                                           sgl=_LAST_SGL["chars"], syl_first=_LAST_SGL["syl"])
+                                           bx, sgl=_LAST_SGL["chars"],
+                                           syl_first=_LAST_SGL["syl"])
 
                         def _finalize(req=req, baseline=baseline, ms1=ms1,
                                       ctrl_text=ctrl_text, ctrl_src=ctrl_src, key=key,
@@ -1039,8 +1038,7 @@ def _ime_bridge_worker():
                                     ms = round(ms1 + ms2, 1)
                                     _write_bridge_resp(req, "final", ms, f2,
                                                        _ctx_tag(ctx_used, ctrl_src),
-                                                       ai_n=(5 if IME_CFG.get("sort_freq", 1) else 20)
-                                                       if (ctx_used and IME_CFG.get("sort_ai", 1)) else 0,
+                                                       rank=_LAST_SORT.get("rank"),
                                                        moves=_LAST_SORT.get("moves", ""),
                                                        sgl=sgl, syl_first=syl_first)
                                     IME["last_ms"] = ms
