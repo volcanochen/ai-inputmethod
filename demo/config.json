@@ -1,6 +1,6 @@
 {
   "ctx_priority": "ocr",
-  "ocr_overlay": 1,
+  "ocr_overlay": 0,
   "ocr_w": 800,
   "ocr_h": 300
 }
